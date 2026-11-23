@@ -1,0 +1,12 @@
+name: bike
+channels:
+  - defaults
+  - conda-forge
+dependencies:
+  - ipykernel=6.31.0
+  - matplotlib=3.10.7
+  - pandas=2.3.3
+  - pip=25.3
+  - python=3.11.14
+  - pip:
+    - bigframes==2.53.0
