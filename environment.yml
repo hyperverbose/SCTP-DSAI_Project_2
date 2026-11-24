@@ -3,10 +3,13 @@ channels:
   - defaults
   - conda-forge
 dependencies:
-  - ipykernel=6.31.0
+  - dbt-bigquery=1.10.3
+  - ipykernel=7.1.0
   - matplotlib=3.10.7
   - pandas=2.3.3
   - pip=25.3
   - python=3.11.14
+  - python-dotenv=1.1.0
+  - requests=2.32.5
   - pip:
     - bigframes==2.53.0

@@ -1,0 +1,9 @@
+models:
+  - name: stg_hires
+    description: Staged hires data with basic transformations
+    columns:
+      - name: rental_id
+        description: Unique rental identifier
+        tests:
+          - unique
+          - not_null

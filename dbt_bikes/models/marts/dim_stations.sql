@@ -1,0 +1,10 @@
+select
+    name,
+    id,
+    latitude,
+    longitude,
+    bikes_count,
+    docks_count,
+    nbEmptyDocks
+from
+    {{source('london_bicycles','cycle_stations')}}

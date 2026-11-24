@@ -1,0 +1,12 @@
+version: 2
+
+sources:
+  - name: london_bicycles
+    database: bigquery-public-data
+    tables:
+      - name: cycle_hire
+        description: Hire information
+      
+      - name: cycle_stations
+        description: Active station information 
+      
