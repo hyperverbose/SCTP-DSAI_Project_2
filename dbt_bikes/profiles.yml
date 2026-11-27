@@ -7,7 +7,7 @@ dbt_bikes:
       location: EU
       method: oauth
       priority: interactive
-      project: 'academic-arcade-514406-d5'
+      project: 'academic-arcade-514406-d5' # change to your account
       threads: 1
       type: bigquery
   target: dev
