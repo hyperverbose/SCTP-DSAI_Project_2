@@ -1,8 +1,12 @@
+import os
+from dotenv import load_dotenv
 import pydeck as pdk
 import streamlit as st
 from google.cloud import bigquery
 
-PROJECT = "academic-arcade-514406-d5"
+load_dotenv()
+
+PROJECT = os.getenv('GCP_PROJECT_ID')
 DATASET = "dbt_bikes"
 
 st.set_page_config(layout="wide", page_title="London bike hire")
