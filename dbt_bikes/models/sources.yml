@@ -5,8 +5,8 @@ sources:
     database: bigquery-public-data
     tables:
       - name: cycle_hire
-        description: Hire information
+        description: 'Hire information'
       
       - name: cycle_stations
-        description: Active station information 
+        description: 'Active station information'
       

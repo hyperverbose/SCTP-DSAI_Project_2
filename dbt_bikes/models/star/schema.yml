@@ -1,0 +1,22 @@
+models:
+  - name: fact_hires
+    description: hire data
+    columns:
+      - name: rental_id
+        description: Unique rental identifier
+        tests:
+          - unique
+          - not_null
+      - name: start_station_name
+        tests:
+          - not_null
+      - name: end_station_name
+        tests:
+          - not_null
+
+  - name: dim_stations
+    columns:
+      - name: id
+        tests:
+          - unique
+          - not_null

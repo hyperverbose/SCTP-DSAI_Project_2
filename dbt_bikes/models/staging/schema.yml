@@ -7,3 +7,10 @@ models:
         tests:
           - unique
           - not_null
+      - name: start_station_name
+        tests:
+          - not_null
+      - name: end_station_name
+        tests:
+          - not_null
+      
