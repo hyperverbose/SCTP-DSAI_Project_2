@@ -3,10 +3,12 @@ channels:
   - defaults
   - conda-forge
 dependencies:
+  - pydeck=0.9.3
   - python=3.11.9
+  - python-dotenv=1.1.0
   - pandas=2.2.2
   - pip=24.0
   - pip:
       - streamlit==1.36.0
       - plotly==5.22.0
-      - google_cloud_bigquery-3.47.0
+      - google-cloud-bigquery[pandas]==3.47.0
