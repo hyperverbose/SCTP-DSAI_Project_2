@@ -6,6 +6,7 @@
 
 select
     rental_id,
+    bike_id,
     duration,
     start_station_name,
     start_date,
