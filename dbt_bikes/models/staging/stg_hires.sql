@@ -66,6 +66,7 @@ select
         end as end_station_name,
         case
             when h.duration <= 0 then m.median_duration       
+            when h.duration > 28800 then 28800
             else h.duration
         end as duration
     )
