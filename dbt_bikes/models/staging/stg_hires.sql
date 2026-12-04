@@ -1,19 +1,34 @@
-
-
 with
 stations as (
     select
-        name
+        regexp_replace(regexp_replace(trim(name), r'\s+', ' '), r'\s+,', ',') as name
     from
         {{ source('london_bicycles', 'cycle_stations') }}
+),
+normalised_missing_fix as (
+    select
+        nullif(regexp_replace(regexp_replace(trim(raw_name), r'\s+', ' '), r'\s+,', ','), '') as raw_name,
+        nullif(regexp_replace(regexp_replace(trim(correct_name), r'\s+', ' '), r'\s+,', ','), '') as correct_name
+    from
+        {{ ref('missing_fix') }}
 ),
 missing_fix as (
     select
         raw_name,
         correct_name
     from
-        {{ ref('missing_fix') }}
-    where correct_name is not null
+        normalised_missing_fix  
+    where raw_name is not null
+      and correct_name is not null
+),
+trimmed_hires as (
+    select
+        h.* replace (
+            nullif(regexp_replace(regexp_replace(trim(h.start_station_name), r'\s+', ' '), r'\s+,', ','), '') as start_station_name,
+            nullif(regexp_replace(regexp_replace(trim(h.end_station_name), r'\s+', ' '), r'\s+,', ','), '') as end_station_name
+        )
+    from
+        {{ source('london_bicycles', 'cycle_hire') }} as h
 ),
 fixed_hires as (
     select
@@ -34,7 +49,7 @@ fixed_hires as (
             end as end_station_name
         )
     from
-        {{ source('london_bicycles', 'cycle_hire') }} as h
+        trimmed_hires as h
     left join missing_fix as start_fix
         on h.start_station_name = start_fix.raw_name
     left join missing_fix as end_fix
