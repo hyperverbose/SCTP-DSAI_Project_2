@@ -623,6 +623,11 @@ if not morning_ranking.empty:
                 ),
                 tooltip=[
                     alt.Tooltip("year:N", title="Year"),
+                    alt.Tooltip(
+                        "net_departures:Q",
+                        bin=alt.Bin(maxbins=30, extent=bin_extent),
+                        title="Net departures per morning (bikes)",
+                    ),
                     alt.Tooltip("count():Q", title="Number of mornings", format="d"),
                     alt.Tooltip(
                         "sum(morning_pct):Q",
@@ -726,3 +731,226 @@ else:
     st.caption(
         "² We chose 5–8 pm to capture weekday travel before and around the end of the workday. "
     )
+@st.cache_data(ttl=3600)
+def load_evening_hourly_flows(station_key):
+    sql = f"""
+    WITH hourly AS (
+        SELECT station_key, london_date, london_hour, departures, arrivals
+        FROM `{PROJECT}.{DATASET}.station_hourly_flows`
+        WHERE EXTRACT(YEAR FROM london_date) IN (2021, 2022)
+    ),
+    station_period AS (
+        SELECT MIN(london_date) AS first_date, MAX(london_date) AS last_date
+        FROM hourly
+        WHERE station_key = @station_key
+    ),
+    observed_weekdays AS (
+        SELECT DISTINCT h.london_date
+        FROM hourly AS h
+        CROSS JOIN station_period AS p
+        WHERE h.london_date BETWEEN p.first_date AND p.last_date
+          AND EXTRACT(DAYOFWEEK FROM h.london_date) BETWEEN 2 AND 6
+    ),
+    evening_flows AS (
+        SELECT
+            london_date,
+            london_hour,
+            SUM(arrivals) AS arrivals,
+            SUM(departures) AS departures
+        FROM hourly
+        WHERE station_key = @station_key
+          AND london_hour BETWEEN 17 AND 19
+        GROUP BY london_date, london_hour
+    )
+    SELECT
+        d.london_date,
+        EXTRACT(YEAR FROM d.london_date) AS year,
+        peak_hour AS london_hour,
+        COALESCE(e.arrivals, 0) AS arrivals,
+        COALESCE(e.departures, 0) AS departures
+    FROM observed_weekdays AS d
+    CROSS JOIN UNNEST([17, 18, 19]) AS peak_hour
+    LEFT JOIN evening_flows AS e
+        ON e.london_date = d.london_date
+       AND e.london_hour = peak_hour
+    ORDER BY d.london_date, peak_hour
+    """
+
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("station_key", "STRING", station_key)
+        ]
+    )
+    return get_client().query(sql, job_config=job_config).to_dataframe()
+
+
+if not evening_ranking.empty:
+    st.subheader("Evening flows by station")
+    st.caption("Monday to Friday, 5 pm to before 8 pm London time.")
+
+    evening_station_names = (
+        evening_ranking.set_index("station_key")["station"].to_dict()
+    )
+    selected_evening_station = st.selectbox(
+        "Select a station from the evening ranking",
+        options=list(evening_station_names),
+        format_func=evening_station_names.__getitem__,
+        key="evening_station",
+    )
+    evening_hourly = load_evening_hourly_flows(selected_evening_station)
+
+    if evening_hourly.empty:
+        st.info("No weekday evening data is available for this station.")
+    else:
+        # Hourly arrivals and departures
+        available_years = sorted(evening_hourly["year"].astype(int).unique())
+        chart_year = st.radio(
+            "Year for hourly chart",
+            options=["All available years", *available_years],
+            horizontal=True,
+            key="evening_hourly_year",
+        )
+        chart_rows = evening_hourly
+        if chart_year != "All available years":
+            chart_rows = evening_hourly.loc[evening_hourly["year"] == chart_year]
+
+        hour_labels = {17: "5–6 pm", 18: "6–7 pm", 19: "7–8 pm"}
+        hourly_average = chart_rows.groupby("london_hour", as_index=False).agg(
+            Arrivals=("arrivals", "mean"),
+            Departures=("departures", "mean"),
+        )
+        hourly_average["hour_label"] = hourly_average["london_hour"].map(hour_labels)
+        hourly_chart_data = hourly_average.melt(
+            id_vars="hour_label",
+            value_vars=["Arrivals", "Departures"],
+            var_name="movement",
+            value_name="avg_bikes",
+        )
+
+        evening_hourly_chart = (
+            alt.Chart(hourly_chart_data)
+            .mark_bar()
+            .encode(
+                x=alt.X("hour_label:N", sort=list(hour_labels.values()), title="London time"),
+                xOffset=alt.XOffset("movement:N", sort=["Arrivals", "Departures"]),
+                y=alt.Y("avg_bikes:Q", title="Average bikes per weekday"),
+                color=alt.Color(
+                    "movement:N",
+                    title=None,
+                    scale=alt.Scale(
+                        domain=["Arrivals", "Departures"],
+                        range=["#059669", "#2563EB"],
+                    ),
+                ),
+                tooltip=[
+                    alt.Tooltip("hour_label:N", title="Hour"),
+                    alt.Tooltip("movement:N", title="Movement"),
+                    alt.Tooltip("avg_bikes:Q", title="Average bikes", format=".1f"),
+                ],
+            )
+            .properties(height=300)
+        )
+        st.altair_chart(evening_hourly_chart, width="stretch")
+
+        # Yearly summary from daily evening totals
+        daily_evening = evening_hourly.groupby(
+            ["year", "london_date"], as_index=False
+        ).agg(
+            arrivals=("arrivals", "sum"),
+            departures=("departures", "sum"),
+        )
+        daily_evening["net_inflow"] = daily_evening["arrivals"] - daily_evening["departures"]
+        daily_evening["had_net_inflow"] = daily_evening["net_inflow"] > 0
+
+        yearly_evening = daily_evening.groupby("year", as_index=False).agg(
+            evenings_included=("london_date", "size"),
+            avg_net_inflow=("net_inflow", "mean"),
+            share_with_net_inflow=("had_net_inflow", "mean"),
+        )
+        yearly_evening["pct_with_net_inflow"] = (
+            100 * yearly_evening.pop("share_with_net_inflow")
+        )
+
+        st.markdown("**Evening net inflow by year**")
+        st.dataframe(
+            yearly_evening.round({
+                "avg_net_inflow": 1,
+                "pct_with_net_inflow": 1,
+            }).rename(columns={
+                "year": "Year",
+                "evenings_included": "Weekday evenings included",
+                "avg_net_inflow": "Avg net arrivals",
+                "pct_with_net_inflow": "Evenings with net inflow (%)",
+            }),
+            hide_index=True,
+        )
+
+        # Yearly histograms with shared bins and a dock-count reference
+        st.markdown("**Distribution of daily evening net inflow**")
+
+        evening_hist_data = daily_evening.copy()
+        evenings_per_year = evening_hist_data.groupby("year")[
+            "net_inflow"
+        ].transform("size")
+        evening_hist_data["evening_pct"] = 100 / evenings_per_year
+
+        min_inflow = int(evening_hist_data["net_inflow"].min())
+        max_inflow = int(evening_hist_data["net_inflow"].max())
+        inflow_bins = alt.Bin(
+            maxbins=30,
+            extent=[min_inflow, max(max_inflow, min_inflow + 1)],
+        )
+        x_title = "Net arrivals per weekday evening (bikes)"
+
+        evening_bars = (
+            alt.Chart()
+            .mark_bar(color="#059669")
+            .encode(
+                x=alt.X("net_inflow:Q", bin=inflow_bins, title=x_title),
+                y=alt.Y(
+                    "sum(evening_pct):Q",
+                    title="Share of evenings",
+                    axis=alt.Axis(labelExpr="datum.label + '%'"),
+                ),
+                tooltip=[
+                    alt.Tooltip("year:N", title="Year"),
+                    alt.Tooltip(
+                        "net_inflow:Q", bin=inflow_bins, title="Net arrivals range (bikes)"
+                    ),
+                    alt.Tooltip("count():Q", title="Number of evenings", format="d"),
+                    alt.Tooltip(
+                        "sum(evening_pct):Q", title="Share of evenings (%)", format=".1f"
+                    ),
+                ],
+            )
+        )
+        evening_layers = [evening_bars]
+
+        evening_dock_counts = evening_ranking.loc[
+            evening_ranking["station_key"] == selected_evening_station,
+            "dock_count",
+        ].dropna()
+
+        if not evening_dock_counts.empty and evening_dock_counts.iloc[0] > 0:
+            evening_dock_count = float(evening_dock_counts.iloc[0])
+            evening_hist_data["recorded_docks"] = evening_dock_count
+            evening_dock_line = (
+                alt.Chart()
+                .mark_rule(color="#475569", strokeDash=[5, 4])
+                .encode(x=alt.X("max(recorded_docks):Q", title=x_title))
+            )
+            evening_layers.append(evening_dock_line)
+
+        evening_histogram = (
+            alt.layer(*evening_layers, data=evening_hist_data)
+            .properties(height=180)
+            .facet(row=alt.Row("year:O", sort="ascending", title=None))
+            .resolve_scale(x="shared", y="shared")
+        )
+        st.altair_chart(evening_histogram, width="stretch")
+
+        if len(evening_layers) > 1:
+            st.caption(
+                f"Dashed line shows recorded dock capacity "
+                f"({evening_dock_count:g} docks)."
+            )
