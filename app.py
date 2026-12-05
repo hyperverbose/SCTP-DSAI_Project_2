@@ -1,3 +1,5 @@
+from html import escape
+import math
 import os
 from dotenv import load_dotenv
 import pydeck as pdk
@@ -31,17 +33,17 @@ def load_stations():
 
 
 @st.cache_data(ttl=3600)
-def load_months():
+def load_years():
     sql = f"""
-    select distinct year, month
+    select distinct year
     from `{PROJECT}.{DATASET}.monthly_hires`
-    order by year, month
+    order by year
     """
     return get_client().query(sql).to_dataframe()
 
 
 @st.cache_data(ttl=3600)
-def load_routes(start_month, end_month, top_n):
+def load_routes(year, top_n):
     sql = f"""
     select
       h.start_station_name,
@@ -52,43 +54,58 @@ def load_routes(start_month, end_month, top_n):
         sum(h.hire_count)
       ) as avg_duration_s
     from `{PROJECT}.{DATASET}.monthly_hires` as h
-    where (
-        h.year > @start_year
-        or (h.year = @start_year and h.month >= @start_month)
-      )
-      and (
-        h.year < @end_year
-        or (h.year = @end_year and h.month <= @end_month)
-      )
-      and h.start_station_name != h.end_station_name
+    where h.year = @year
     group by 1, 2
     order by journeys desc
     limit @top_n
     """
     cfg = bigquery.QueryJobConfig(query_parameters=[
-        bigquery.ScalarQueryParameter("start_year", "INT64", start_month[0]),
-        bigquery.ScalarQueryParameter("start_month", "INT64", start_month[1]),
-        bigquery.ScalarQueryParameter("end_year", "INT64", end_month[0]),
-        bigquery.ScalarQueryParameter("end_month", "INT64", end_month[1]),
+        bigquery.ScalarQueryParameter("year", "INT64", year),
         bigquery.ScalarQueryParameter("top_n", "INT64", top_n),
     ])
     return get_client().query(sql, job_config=cfg).to_dataframe()
 
 
 @st.cache_data(ttl=3600)
-def load_station_flows(start_month, end_month):
+def load_year_kpis(year):
+    sql = f"""
+    WITH selected_hires AS (
+      SELECT duration
+      FROM `{PROJECT}.{DATASET}.fact_hires`
+      WHERE EXTRACT(YEAR FROM start_date) = @year
+    ),
+    journey_totals AS (
+      SELECT
+        COUNT(*) AS total_journeys,
+        AVG(duration) AS average_duration_s
+      FROM selected_hires
+    ),
+    median_duration AS (
+      SELECT PERCENTILE_CONT(duration, 0.5) OVER () AS median_duration_s
+      FROM selected_hires
+      WHERE duration IS NOT NULL
+      QUALIFY ROW_NUMBER() OVER () = 1
+    )
+    SELECT
+      journey_totals.total_journeys,
+      journey_totals.average_duration_s,
+      median_duration.median_duration_s
+    FROM journey_totals
+    LEFT JOIN median_duration ON TRUE
+    """
+    cfg = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("year", "INT64", year),
+    ])
+    return get_client().query(sql, job_config=cfg).to_dataframe()
+
+
+@st.cache_data(ttl=3600)
+def load_station_flows(year):
     sql = f"""
     with selected_hires as (
       select start_station_name, end_station_name, hire_count
       from `{PROJECT}.{DATASET}.monthly_hires`
-      where (
-          year > @start_year
-          or (year = @start_year and month >= @start_month)
-        )
-        and (
-          year < @end_year
-          or (year = @end_year and month <= @end_month)
-        )
+      where year = @year
         and start_station_name != end_station_name
     ),
     station_flow_rows as (
@@ -116,42 +133,76 @@ def load_station_flows(start_month, end_month):
     group by 1
     """
     cfg = bigquery.QueryJobConfig(query_parameters=[
-        bigquery.ScalarQueryParameter("start_year", "INT64", start_month[0]),
-        bigquery.ScalarQueryParameter("start_month", "INT64", start_month[1]),
-        bigquery.ScalarQueryParameter("end_year", "INT64", end_month[0]),
-        bigquery.ScalarQueryParameter("end_month", "INT64", end_month[1]),
+        bigquery.ScalarQueryParameter("year", "INT64", year),
     ])
     return get_client().query(sql, job_config=cfg).to_dataframe()
 
 
 # ---- Sidebar filters
 st.sidebar.header("Filters")
-months = load_months()
-month_options = [
-    (int(row.year), int(row.month))
-    for row in months.itertuples(index=False)
-]
+years = load_years()
+year_options = [int(year) for year in years["year"]]
 
-if not month_options:
-    st.info("No monthly hire data is available.")
+if not year_options:
+    st.info("No hire data is available.")
     st.stop()
 
-month_range = st.sidebar.select_slider(
-    "Month-year range",
-    options=month_options,
-    value=(month_options[-14], month_options[-2]),
-    format_func=lambda value: f"{value[0]}-{value[1]:02d}",
+st.markdown(
+    """
+    <style>
+    .st-key-year_selector label {
+        font-size: 1.1rem;
+        font-weight: 600;
+    }
+    .st-key-year_selector div[data-baseweb="select"] > div {
+        min-height: 3.25rem;
+        font-size: 1.25rem;
+    }
+    .st-key-year_selector div[data-baseweb="select"] input {
+        font-size: 1.25rem;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
-top_n = st.sidebar.slider("Max routes shown", 10, 500, 100)
+selected_year = st.sidebar.selectbox(
+    "Year",
+    options=year_options,
+    index=len(year_options) - 2,
+    key="year_selector",
+)
+top_n = st.sidebar.slider("Max routes shown", 10, 500, 150)
+active_station_count = st.sidebar.slider(
+    "Most active stations shown", 1, 50, 20
+)
 
 stations = load_stations().copy()
-station_flows = load_station_flows(month_range[0], month_range[1])
+station_flows = load_station_flows(selected_year)
 stations = stations.merge(station_flows, on="station_name", how="left")
 stations[["from_journeys", "to_journeys"]] = stations[
     ["from_journeys", "to_journeys"]
 ].fillna(0)
 stations["tooltip_text"] = stations["station_name"]
 station_activity = stations["from_journeys"] + stations["to_journeys"]
+active_station_indexes = set(
+    station_activity[station_activity > 0].nlargest(active_station_count).index
+)
+stations["station_color"] = [
+    [20, 150, 90, 220] if index in active_station_indexes
+    else [90, 90, 90, 180]
+    for index in stations.index
+]
+max_station_activity = station_activity.max()
+if max_station_activity > 0:
+    most_active_station_row = stations.loc[station_activity.idxmax()]
+    most_active_station = most_active_station_row["station_name"]
+    most_active_station_departures = most_active_station_row["from_journeys"]
+    most_active_station_arrivals = most_active_station_row["to_journeys"]
+else:
+    most_active_station = "n/a"
+    max_station_activity = 0
+    most_active_station_departures = 0
+    most_active_station_arrivals = 0
 activity_range = station_activity.max() - station_activity.min()
 if activity_range:
     stations["station_radius"] = (
@@ -159,15 +210,50 @@ if activity_range:
     )
 else:
     stations["station_radius"] = 10
-routes = load_routes(month_range[0], month_range[1], top_n)
+routes = load_routes(selected_year, top_n)
+year_kpis = load_year_kpis(selected_year).iloc[0]
+same_station_routes = routes.loc[
+    routes["start_station_name"] == routes["end_station_name"]
+].copy()
+arc_routes = routes.loc[
+    routes["start_station_name"] != routes["end_station_name"]
+].copy()
 
 # ---- Join coordinates
 station_coordinates = stations.set_index("station_name")[["latitude", "longitude"]]
 arcs = (
-    routes
+    arc_routes
     .join(station_coordinates.add_prefix("start_"), on="start_station_name")
     .join(station_coordinates.add_prefix("end_"), on="end_station_name")
     .dropna(subset=["start_latitude", "end_latitude"])
+)
+same_station_journeys = (
+    same_station_routes
+    .join(
+        station_coordinates.add_prefix("station_"),
+        on="start_station_name",
+    )
+    .dropna(subset=["station_latitude", "station_longitude"])
+    .join(
+        stations.set_index("station_name")[["station_radius"]],
+        on="start_station_name",
+    )
+)
+same_station_journeys["loop_radius"] = (
+    same_station_journeys["station_radius"] + 8
+)
+max_loop_journeys = same_station_journeys["journeys"].max()
+if not same_station_journeys.empty and max_loop_journeys > 0:
+    same_station_journeys["loop_width"] = (
+        same_station_journeys["journeys"] / max_loop_journeys * 8
+    )
+else:
+    same_station_journeys["loop_width"] = 0
+same_station_journeys["tooltip_text"] = (
+    same_station_journeys["start_station_name"]
+    + " ("
+    + same_station_journeys["journeys"].map(lambda count: f"{int(count):,}")
+    + " journeys)"
 )
 arcs["tooltip_text"] = (
     arcs["start_station_name"]
@@ -181,7 +267,7 @@ arcs["arc_height"] = arcs["start_station_name"].lt(
     arcs["end_station_name"]
 ).map({True: 0.2, False: 0.4})
 if not arcs.empty and arcs["journeys"].max() > 0:
-    arcs["arc_width"] = arcs["journeys"] / arcs["journeys"].max() * 20
+    arcs["arc_width"] = arcs["journeys"] / arcs["journeys"].max() * 10
     journey_range = arcs["journeys"].max() - arcs["journeys"].min()
     if journey_range > 0:
         color_scale = (arcs["journeys"] - arcs["journeys"].min()) / journey_range
@@ -191,7 +277,7 @@ else:
     arcs["arc_width"] = 0
     color_scale = arcs["journeys"]
 
-gray = (120, 120, 120)
+gray = (100, 100, 150)
 blue = (10, 50, 221)
 arcs["arc_color"] = color_scale.map(
     lambda value: [
@@ -201,18 +287,31 @@ arcs["arc_color"] = color_scale.map(
 )
 
 # ---- KPIs
-c1, c2, c3 = st.columns(3)
-total_journeys = arcs["journeys"].sum()
-c1.metric("Journeys (routes shown)", f"{int(total_journeys):,}")
-if total_journeys:
-    average_duration_s = (
-        arcs["avg_duration_s"] * arcs["journeys"]
-    ).sum() / total_journeys
-    duration_label = f"{average_duration_s / 60:.0f} min"
-else:
-    duration_label = "n/a"
-c2.metric("Avg duration (routes shown)", duration_label)
-c3.metric("Routes shown", len(arcs))
+c1, c2, c3, c4 = st.columns([1, 1, 1, 2])
+c1.metric("Total journeys", f"{int(year_kpis['total_journeys']):,}")
+
+average_duration_s = year_kpis["average_duration_s"]
+average_duration_label = "n/a"
+if average_duration_s is not None and math.isfinite(float(average_duration_s)):
+    average_duration_label = f"{float(average_duration_s) / 60:.1f} min"
+c2.metric("Average journey duration", average_duration_label)
+
+median_duration_s = year_kpis["median_duration_s"]
+median_duration_label = "n/a"
+if median_duration_s is not None and math.isfinite(float(median_duration_s)):
+    median_duration_label = f"{float(median_duration_s) / 60:.1f} min"
+c3.metric("Median journey duration", median_duration_label)
+c4.markdown("Most active station")
+c4.markdown(
+    f'<div style="font-size:1.3rem; font-weight:600; line-height:1.3; '
+    f'overflow-wrap:anywhere;">{escape(most_active_station)}</div>',
+    unsafe_allow_html=True,
+)
+if max_station_activity > 0:
+    c4.caption(
+        f"{int(most_active_station_departures):,} departures + "
+        f"{int(most_active_station_arrivals):,} arrivals"
+    )
 
 # ---- Map
 arc_layer = pdk.Layer(
@@ -221,18 +320,30 @@ arc_layer = pdk.Layer(
     get_target_position=["end_longitude", "end_latitude"],
     get_width="arc_width",
     get_height="arc_height",
-    get_source_color=[255, 255, 255, 180],
+    get_source_color=[255, 255, 255, 20],
     get_target_color="arc_color",
     pickable=True,
 )
 station_layer = pdk.Layer(
     "ScatterplotLayer", stations,
     get_position=["longitude", "latitude"],
-    get_radius="station_radius", get_fill_color=[90, 90, 90, 180],
+    get_radius="station_radius", get_fill_color="station_color",
+    pickable=True,
+)
+same_station_layer = pdk.Layer(
+    "ScatterplotLayer", same_station_journeys,
+    get_position=["station_longitude", "station_latitude"],
+    get_radius="loop_radius",
+    get_line_color=[10, 50, 221, 220],
+    get_line_width="loop_width",
+    line_width_units="pixels",
+    line_width_max_pixels=8,
+    filled=False,
+    stroked=True,
     pickable=True,
 )
 st.pydeck_chart(pdk.Deck(
-    layers=[station_layer, arc_layer],
+    layers=[station_layer, arc_layer, same_station_layer],
     initial_view_state=pdk.ViewState(latitude=51.51, longitude=-0.12, zoom=11, pitch=35),
     map_style="light",
     tooltip={"text": "{tooltip_text}"},
@@ -240,10 +351,12 @@ st.pydeck_chart(pdk.Deck(
 
 # ---- Table
 st.subheader("Top routes")
-route_table = arcs[
-    ["start_station_name", "end_station_name", "journeys", "avg_duration_s"]
-].copy()
+visible_route_indexes = arcs.index.union(same_station_journeys.index)
+route_table = routes.loc[visible_route_indexes, [
+    "start_station_name", "end_station_name", "journeys", "avg_duration_s"
+]].sort_values("journeys", ascending=False).copy()
 route_table["avg_duration_min"] = route_table.pop("avg_duration_s") / 60
+route_table.insert(0, "Rank", range(1, len(route_table) + 1))
 st.dataframe(route_table, use_container_width=True, hide_index=True)
 
 @st.cache_data(ttl=3600)
@@ -397,12 +510,11 @@ else:
     st.altair_chart(morning_chart, use_container_width=True)
 
     st.markdown("**Top 20 station details**")
-    ranking_table = morning_ranking.round({
+    ranking_table = morning_ranking.drop(columns="station_key").round({
         "avg_net_departures": 1,
         "pct_mornings_with_net_outflow": 1,
         "net_outflow_pct_of_capacity": 1,
     }).rename(columns={
-        "station_key": "Station key",
         "station": "Station",
         "avg_net_departures": "Avg net departures",
         "pct_mornings_with_net_outflow": "Mornings with net outflow (%)",
@@ -711,11 +823,10 @@ else:
     st.altair_chart(evening_chart, use_container_width=True)
 
     st.markdown("**Top 20 station details**")
-    evening_table = evening_ranking.round({
+    evening_table = evening_ranking.drop(columns="station_key").round({
         "avg_net_arrivals": 1,
         "pct_evenings_with_net_inflow": 1,
     }).rename(columns={
-        "station_key": "Station key",
         "station": "Station",
         "avg_net_arrivals": "Avg net arrivals",
         "pct_evenings_with_net_inflow": "Evenings with net inflow (%)",

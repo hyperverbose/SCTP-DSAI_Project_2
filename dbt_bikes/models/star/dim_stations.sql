@@ -7,4 +7,4 @@ select
     docks_count,
     nbEmptyDocks
 from
-    {{source('london_bicycles','cycle_stations')}}
+    {{ref('stg_stations')}}
