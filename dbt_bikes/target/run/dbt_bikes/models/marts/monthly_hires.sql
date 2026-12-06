@@ -2,7 +2,7 @@
   
     
 
-    create or replace table `academic-arcade-514406-d5`.`dbt_bikes`.`monthly_hires`
+    create or replace table `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`monthly_hires`
       
     
     
@@ -19,7 +19,7 @@ select
     extract(month from start_date) as month,
     count(*) as hire_count,
     avg(duration) as average_duration
-from `academic-arcade-514406-d5`.`dbt_bikes`.`fact_hires`
+from `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`fact_hires`
 group by 1, 2, 3, 4
 order by 3, 4, 1, 2
     );

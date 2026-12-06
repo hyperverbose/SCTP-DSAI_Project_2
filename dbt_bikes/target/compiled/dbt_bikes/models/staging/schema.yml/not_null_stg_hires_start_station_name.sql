@@ -1,0 +1,11 @@
+
+    
+    
+
+
+
+select start_station_name
+from `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`stg_hires`
+where start_station_name is null
+
+
