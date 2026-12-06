@@ -7,7 +7,7 @@ dbt_bikes:
       location: EU
       method: oauth
       priority: interactive
-      project: '' # change to your account
+      project: 'project-3abb2516-714a-48f9-8a7' 
       threads: 1
       type: bigquery
   target: dev
