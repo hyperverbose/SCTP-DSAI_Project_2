@@ -30,9 +30,9 @@
        
 2. A Google Cloud project with the BigQuery API enabled; input your project ID in .env and dbt_bikes/profile.yml.
 
-3. Use the `bike` Conda environment for dbt and notebooks. For the dashboard on macOS, use the project `.venv` as shown below.
+3. Use the `bike` Conda environment for dbt and notebooks. For the dashboard, use the project `.venv` as shown below.
 
-### Run the Streamlit Dashboard
+### Run the Streamlit Dashboard macOS
 
 From the project directory, create the dashboard environment once and install its dependencies:
 
