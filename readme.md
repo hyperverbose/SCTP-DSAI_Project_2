@@ -1,4 +1,4 @@
-# London Bikes Analysis and Dashboard
+# London Bikes Analysis
 
 ### Requirements 
 
@@ -19,7 +19,7 @@
 
 
 
-# London Bikes Analysis and Dashboard
+# London Bikes Dashboard
 
 ### Requirements 
 
@@ -46,13 +46,35 @@ Whenever you open a new terminal, activate `.venv` from the project directory be
 
 ```bash
 source .venv/bin/activate
-gcloud auth application-default login
 python -m streamlit run app.py
 ```
 
-Open [http://localhost:8501](http://localhost:8501) in your browser.
+### Run the dashboard on Linux
 
+The setup commands above also work on Linux:
 
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install streamlit altair pydeck plotly google-cloud-bigquery pandas pyarrow db-dtypes
+python -m streamlit run app.py
+```
 
-### Repository Contents
+### Run the dashboard on Windows (PowerShell)
+
+From the project directory, create and activate the virtual environment, install the dashboard dependencies, and start the app:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install streamlit altair pydeck plotly google-cloud-bigquery pandas pyarrow db-dtypes
+python -m streamlit run app.py
+```
+
+If PowerShell blocks environment activation, allow scripts for the current terminal session and activate again:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
 
