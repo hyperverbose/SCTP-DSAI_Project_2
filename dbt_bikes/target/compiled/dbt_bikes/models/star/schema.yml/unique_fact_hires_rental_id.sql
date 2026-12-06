@@ -5,7 +5,7 @@
 with dbt_test__target as (
 
   select rental_id as unique_field
-  from `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`fact_hires`
+  from `project-3abb2516-714a-48f9-8a7`.`dbt_bikes`.`fact_hires`
   where rental_id is not null
 
 )

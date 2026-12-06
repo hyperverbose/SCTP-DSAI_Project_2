@@ -1,4 +1,5 @@
 
+    
     select
       count(*) as failures,
       count(*) != 0 as should_warn,
@@ -16,7 +17,7 @@
             regexp_replace(regexp_replace(trim(correct_name), r'\s+', ' '), r'\s+,', ','),
             ''
         ) as correct_name
-    from `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`missing_fix`
+    from `project-3abb2516-714a-48f9-8a7`.`dbt_bikes`.`missing_fix`
 )
 
 select
