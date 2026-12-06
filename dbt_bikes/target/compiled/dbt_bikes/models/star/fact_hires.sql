@@ -8,4 +8,4 @@ select
     start_date,
     end_station_name,
     end_date    
-from `academic-arcade-514406-d5`.`dbt_bikes`.`stg_hires`
+from `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`stg_hires`

@@ -7,4 +7,4 @@ select
     docks_count,
     nbEmptyDocks
 from
-    `academic-arcade-514406-d5`.`dbt_bikes`.`stg_stations`
+    `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`stg_stations`

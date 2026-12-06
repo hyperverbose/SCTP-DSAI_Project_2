@@ -1,6 +1,6 @@
 
 
-  create or replace view `academic-arcade-514406-d5`.`dbt_bikes`.`stg_hires`
+  create or replace view `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`stg_hires`
   OPTIONS()
   as with
 stations as (
@@ -14,7 +14,7 @@ normalised_missing_fix as (
         nullif(regexp_replace(regexp_replace(trim(raw_name), r'\s+', ' '), r'\s+,', ','), '') as raw_name,
         nullif(regexp_replace(regexp_replace(trim(correct_name), r'\s+', ' '), r'\s+,', ','), '') as correct_name
     from
-        `academic-arcade-514406-d5`.`dbt_bikes`.`missing_fix`
+        `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`missing_fix`
 ),
 missing_fix as (
     select
