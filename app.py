@@ -4,7 +4,26 @@ import pydeck as pdk
 import streamlit as st
 import altair as alt
 import importlib
-from dotenv import load_dotenv
+
+
+def load_dotenv():
+    """Load simple KEY=VALUE entries from .env without external dependencies."""
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if not os.path.isfile(env_path):
+        env_path = os.path.join(os.getcwd(), ".env")
+    if not os.path.isfile(env_path):
+        return
+
+    with open(env_path, encoding="utf-8") as env_file:
+        for raw_line in env_file:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("'\"")
+            os.environ.setdefault(key, value)
+
 
 try:
     go = importlib.import_module("plotly.graph_objects")
@@ -665,39 +684,14 @@ def load_summary_annual():
     return get_client().query(sql).to_dataframe()
 
 
-@st.cache_data(ttl=3600)
-def load_missing_bike_summary():
-    sql = f"""
-    SELECT
-        COUNT(*) AS total_hires,
-        COUNTIF(bike_id IS NULL) AS missing_bike_id_hires,
-        ROUND(100 * SAFE_DIVIDE(
-            COUNTIF(bike_id IS NULL), COUNT(*)
-        ), 6) AS pct_missing_bike_id
-    FROM `{PROJECT}.{DATASET}.fact_hires`
-    WHERE DATE(start_date) >= DATE '2017-01-01'
-      AND DATE(start_date) < DATE '2023-01-01'
-    """
-    return get_client().query(sql).to_dataframe()
-
-
-@st.cache_data(ttl=3600)
 def load_missing_bike_annual():
-    sql = f"""
-    SELECT
-        EXTRACT(YEAR FROM start_date) AS year,
-        COUNT(*) AS total_hires,
-        COUNTIF(bike_id IS NULL) AS missing_bike_id_hires,
-        ROUND(100 * SAFE_DIVIDE(
-            COUNTIF(bike_id IS NULL), COUNT(*)
-        ), 6) AS pct_missing_bike_id
-    FROM `{PROJECT}.{DATASET}.fact_hires`
-    WHERE DATE(start_date) >= DATE '2017-01-01'
-      AND DATE(start_date) < DATE '2023-01-01'
-    GROUP BY year
-    ORDER BY year
-    """
-    return get_client().query(sql).to_dataframe()
+    annual = load_summary_annual()[
+        ["year", "total_hires", "missing_bike_id_hires"]
+    ].copy()
+    annual["pct_missing_bike_id"] = (
+        100 * annual["missing_bike_id_hires"] / annual["total_hires"]
+    ).round(6)
+    return annual
 
 
 @st.cache_data(ttl=3600)
@@ -719,24 +713,14 @@ def load_missing_bike_end_stations():
     return get_client().query(sql).to_dataframe()
 
 
-@st.cache_data(ttl=3600)
 def load_unreturned_annual():
-    sql = f"""
-    SELECT
-        EXTRACT(YEAR FROM start_date) AS year,
-        COUNT(*) AS total_hires,
-        COUNTIF(end_station_name = 'Unreturned') AS unreturned_hires,
-        ROUND(100 * SAFE_DIVIDE(
-            COUNTIF(end_station_name = 'Unreturned'), COUNT(*)
-        ), 4) AS pct_unreturned
-    FROM `{PROJECT}.{DATASET}.fact_hires`
-    WHERE DATE(start_date) >= DATE '2017-01-01'
-      AND DATE(start_date) < DATE '2023-01-01'
-    GROUP BY year
-    ORDER BY year
-    """
-    df = get_client().query(sql).to_dataframe()
+    df = load_summary_annual()[
+        ["year", "total_hires", "unreturned_hires"]
+    ].copy()
     if not df.empty:
+        df["pct_unreturned"] = (
+            100 * df["unreturned_hires"] / df["total_hires"]
+        ).round(4)
         previous = df["unreturned_hires"].shift(1)
         df["yoy_change_hires"] = df["unreturned_hires"] - previous
         df["yoy_change_pct"] = (
@@ -2325,24 +2309,21 @@ def render_missing_bikes():
     if missing_tabs[0].open:
         with missing_tabs[0]:
             st.subheader("Missing bike IDs")
-            missing_summary = load_missing_bike_summary()
             missing_annual = load_missing_bike_annual()
             missing_end = load_missing_bike_end_stations()
 
-            if missing_summary.empty:
+            if missing_annual.empty:
                 st.info("No hire records were found for 2017–2022.")
             else:
-                summary_row = missing_summary.iloc[0]
+                total_hires = int(missing_annual["total_hires"].sum())
+                missing_bike_ids = int(
+                    missing_annual["missing_bike_id_hires"].sum()
+                )
+                missing_id_share = 100 * missing_bike_ids / total_hires
                 c1, c2, c3 = st.columns(3)
-                c1.metric("Total hires", f"{int(summary_row['total_hires']):,}")
-                c2.metric(
-                    "Missing bike IDs",
-                    f"{int(summary_row['missing_bike_id_hires']):,}",
-                )
-                c3.metric(
-                    "Missing ID share",
-                    f"{float(summary_row['pct_missing_bike_id']):.6f}%",
-                )
+                c1.metric("Total hires", f"{total_hires:,}")
+                c2.metric("Missing bike IDs", f"{missing_bike_ids:,}")
+                c3.metric("Missing ID share", f"{missing_id_share:.6f}%")
 
             st.markdown("**Missing bike IDs by year**")
             if not missing_annual.empty:
