@@ -7,7 +7,7 @@ with hourly as (
         london_hour,
         departures,
         arrivals
-    from `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`station_hourly_flows`
+    from `project-3abb2516-714a-48f9-8a7`.`dbt_bikes`.`station_hourly_flows`
 ),
 
 station_periods as (

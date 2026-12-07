@@ -6,7 +6,7 @@ with trips as (
         start_date,
         end_station_name,
         end_date
-    from `project-e798464b-cd8b-491d-95d`.`dbt_bikes`.`stg_hires`
+    from `project-3abb2516-714a-48f9-8a7`.`dbt_bikes`.`stg_hires`
 ),
 
 station_events as (
