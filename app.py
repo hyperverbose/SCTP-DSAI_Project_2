@@ -1526,7 +1526,7 @@ def render_low_rides():
                                     "size": utilization["docks_count"],
                                     "sizemode": "area",
                                     "sizeref": (
-                                        2 * utilization["docks_count"].max() / (24 ** 2)
+                                        2 * utilization["docks_count"].max() / (40 ** 2)
                                     ),
                                     "color": utilization["dep_util_pct"],
                                     "colorscale": "RdYlGn",
@@ -1538,10 +1538,30 @@ def render_low_rides():
                                 hovertemplate=(
                                     "<b>%{text}</b><br>"
                                     "Departure utilization: %{x:.1f}%<br>"
-                                    "Arrival utilization: %{y:.1f}%"
-                                    "<extra></extra>"
+                                    "Arrival utilization: %{y:.1f}%<br>"
+                                    "Docks: %{marker.size}<extra></extra>" #add dock count to hover template
                                 ),
                             )
+                        )
+                        # --- NEW CODE: Add shaded rectangle ---
+                        fig.add_shape(
+                            type="rect",
+                            x0=0,
+                            y0=0,
+                            x1=50,
+                            y1=50,
+                            fillcolor="rgba(231, 76, 60, 0.15)",  # Light red/pink
+                            line_width=0,
+                            layer="below",  # Keeps it behind the bubbles
+                        )
+                        # --- NEW CODE: Add the text annotation ---
+                        fig.add_annotation(
+                            x=15,  # Center of the shaded box
+                            y=8,  # Positioned towards the bottom
+                            text="<b>Low Utilization Zone</b><br>(Excess Docks)",
+                            showarrow=False,
+                            font=dict(color="#B03A2E", size=13), # Dark red text
+                            align="center",
                         )
                         fig.add_hline(
                             y=50,
@@ -1556,9 +1576,12 @@ def render_low_rides():
                             annotation_text="50% departure capacity",
                         )
                         fig.update_layout(
-                            height=550,
+                            height=400,
+                            margin=dict(t=40, b=40), # Reduces top/bottom whitespace
                             xaxis_title="Peak departure utilization (% of docks)",
                             yaxis_title="Peak arrival utilization (% of docks)",
+                            xaxis=dict(range=[0, 100]), # add range to x-axis to ensure it goes from 0 to 100
+                            yaxis=dict(range=[0, 100]), # add range to y-axis to ensure it goes from 0 to 100
                         )
                         st.plotly_chart(fig, width="stretch")
                         low_utilization = utilization.loc[
