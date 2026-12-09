@@ -1580,8 +1580,8 @@ def render_low_rides():
                             margin=dict(t=40, b=40), # Reduces top/bottom whitespace
                             xaxis_title="Peak departure utilization (% of docks)",
                             yaxis_title="Peak arrival utilization (% of docks)",
-                            xaxis=dict(range=[0, 100]), # add range to x-axis to ensure it goes from 0 to 100
-                            yaxis=dict(range=[0, 100]), # add range to y-axis to ensure it goes from 0 to 100
+                            xaxis=dict(range=[0, 100], showgrid=False, dtick=20), # add range to x-axis to ensure it goes from 0 to 100
+                            yaxis=dict(range=[0, 100], showgrid=False, dtick=20), # add range to y-axis to ensure it goes from 0 to 100
                         )
                         st.plotly_chart(fig, width="stretch")
                         low_utilization = utilization.loc[
@@ -1621,6 +1621,10 @@ def render_low_rides():
                             float(flow["dep_avg_daily"].max()),
                             float(flow["arr_avg_daily"].max()),
                         )
+                        max_peak_hourly = max(
+                            float(flow["dep_max_hourly"].max()),
+                            float(flow["arr_max_hourly"].max()),
+                        )
                         fig = make_subplots(
                             rows=1,
                             cols=2,
@@ -1637,7 +1641,8 @@ def render_low_rides():
                                     "line": {"width": 1, "color": "black"},
                                 },
                                 text=flow["station_name"],
-                                hovertemplate="<b>%{text}</b><br>Departures: %{x:.1f}<br>Arrivals: %{y:.1f}<extra></extra>",
+                                customdata=flow[["docks_count"]], # add docks_count to customdata for hovertemplate
+                                hovertemplate="<b>%{text}</b><br>Departures: %{x:.1f}<br>Arrivals: %{y:.1f}<br>Dock Count: %{customdata[0]}<extra></extra>",
                             ),
                             row=1,
                             col=1,
@@ -1664,12 +1669,25 @@ def render_low_rides():
                                     "line": {"width": 1, "color": "black"},
                                 },
                                 text=flow["station_name"],
-                                hovertemplate="<b>%{text}</b><br>Departures: %{x}<br>Arrivals: %{y}<extra></extra>",
+                                customdata=flow[["docks_count"]].values,
+                                hovertemplate="<b>%{text}</b><br>Departures: %{x}<br>Arrivals: %{y}<br>Dock Count: %{customdata[0]}<extra></extra>",
                             ),
                             row=1,
                             col=2,
                         )
-                        fig.update_layout(height=500, showlegend=False)
+                        fig.add_trace(
+                            go.Scatter(
+                                x=[0, max_peak_hourly],
+                                y=[0, max_peak_hourly],
+                                mode="lines",
+                                line={"color": "red", "dash": "dash"},
+                                showlegend=False,
+                                hoverinfo="skip",
+                            ),
+                            row=1,
+                            col=2,
+                            )                        
+                        fig.update_layout(height=350, margin=dict(t=50, b=40, l=40, r=40), showlegend=False)
                         fig.update_xaxes(title_text="Average departures", row=1, col=1)
                         fig.update_yaxes(title_text="Average arrivals", row=1, col=1)
                         fig.update_xaxes(title_text="Peak departures", row=1, col=2)
