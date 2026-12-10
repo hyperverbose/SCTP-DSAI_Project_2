@@ -31,7 +31,7 @@ morning_flows as (
         london_date,
         sum(departures) - sum(arrivals) as morning_net_outflow
     from hourly
-    where london_hour between 7 and 9
+    where london_hour between 8 and 10
     group by station_key, london_date
 ),
 

@@ -4,6 +4,7 @@ import pydeck as pdk
 import streamlit as st
 import altair as alt
 import importlib
+import pandas as pd
 
 
 def load_dotenv():
@@ -40,6 +41,11 @@ PROJECT = os.getenv("GCP_PROJECT_ID")
 DATASET = "dbt_bikes"
 
 
+# ==============================================================================
+# 2. UI HELPERS & BIGQUERY CLIENT
+# ==============================================================================
+
+
 def show_key_finding(message):
     with st.container(border=True):
         st.markdown(message)
@@ -49,6 +55,18 @@ def show_key_finding(message):
 def get_client():
     return bigquery.Client(project=PROJECT, location="EU")
 
+
+def run_query(query: str) -> pd.DataFrame:
+    client = get_client()
+    query_job = client.query(query)
+    results = query_job.result()
+    return results.to_dataframe()
+
+
+# ==============================================================================
+# 3. CORE STATION, ROUTE & KPI QUERIES
+# ==============================================================================
+# 3a. Station Metadata & Year Selectors (load_stations, load_years)
 
 @st.cache_data(ttl=3600)
 def load_stations():
@@ -71,7 +89,7 @@ def load_years():
     """
     return get_client().query(sql).to_dataframe()
 
-
+# 3b. Route & Network Flow Queries (load_routes, load_year_kpis, load_station_flows)
 @st.cache_data(ttl=3600)
 def load_routes(year, top_n):
     sql = f"""
@@ -171,6 +189,102 @@ def load_station_flows(year):
     ])
     return get_client().query(sql, job_config=cfg).to_dataframe()
 
+
+# ==============================================================================
+# 4. NETWORK HOURLY DEMAND & CHART HELPER
+# ==============================================================================
+# 4a. Hourly Demand Query (load_hourly_demand)
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_hourly_demand(selected_year: int) -> pd.DataFrame:
+
+    query = f"""
+        SELECT
+            period,
+            day_type,
+            london_hour,
+            avg_hourly_rides
+
+        FROM `{PROJECT}.{DATASET}.hourly_demand`
+
+        WHERE period IN (
+            CAST({int(selected_year)} AS STRING),
+            '2017–2022 Avg'
+        )
+
+        ORDER BY
+            period,
+            day_type,
+            london_hour
+    """
+
+    return run_query(query)
+
+# 4b. Hourly Demand Chart Renderer (render_hourly_demand)
+
+def render_hourly_demand(selected_year: int = 2022):
+    st.markdown("#### Weekday commuter peaks vs. weekend leisure demand")
+    df_hourly = load_hourly_demand(selected_year)
+
+    rush_bands = (
+        alt.Chart(
+            alt.Data(values=[
+                {"start": 7.5, "end": 9.5, "label": "AM Rush"},
+                {"start": 16.5, "end": 18.5, "label": "PM Rush"},
+            ])
+        )
+        .mark_rect(opacity=0.1, color="#E32017")
+        .encode(x="start:Q", x2="end:Q")
+    )
+
+    hourly_line = (
+        alt.Chart(df_hourly)
+        .mark_line(point=True, strokeWidth=3)
+        .encode(
+            x=alt.X(
+                "london_hour:Q",
+                title="Hour of day (London local time)",
+                scale=alt.Scale(domain=[0, 23]),
+            ),
+            y=alt.Y("avg_hourly_rides:Q", title="Average network rides / hour"),
+            color=alt.Color(
+                "day_type:N",
+                title="Day type",
+                scale=alt.Scale(
+                    domain=["Weekday", "Weekend"],
+                    range=["#E32017", "#1C3F94"],
+                ),
+            ),
+            strokeDash=alt.StrokeDash(
+                "period:N",
+                title="Period",
+                scale=alt.Scale(
+                    domain=[str(selected_year), "2017–2022 Avg"],
+                    range=[[1, 0], [5, 5]],
+                ),
+            ),
+            tooltip=[
+                alt.Tooltip("period:N", title="Period"),
+                alt.Tooltip("day_type:N", title="Day type"),
+                alt.Tooltip("london_hour:Q", title="Hour (0–23)"),
+                alt.Tooltip("avg_hourly_rides:Q", title="Avg rides / hr", format=","),
+            ],
+        )
+    )
+
+    st.altair_chart(
+        (rush_bands + hourly_line).properties(height=360),
+        use_container_width=True,
+    )
+    show_key_finding(
+        "**Key finding:** Weekday demand spikes sharply at **08:00** and **17:00**, "
+        "proving overnight van rebalancing alone cannot prevent peak-hour dock depletion."
+    )
+
+# ==============================================================================
+# 5. LOW-UTILIZATION STATIONS (BOTTOM 40 ANALYSIS)
+# ==============================================================================
+# 5a. Bottom 40 Ranking & Dock Turnover Query (load_bottom_40_stations)
 
 @st.cache_data(ttl=3600)
 def load_bottom_40_stations():
@@ -279,7 +393,7 @@ def load_bottom_40_stations():
             SAFE_DIVIDE(d.dep_rides_last_12m, d.dep_active_days_last_12m),
             SAFE_DIVIDE(a.arr_rides_last_12m, a.arr_active_days_last_12m)
         ), 2) AS dep_arr_ratio,
-        ds.docks_count,
+        ds.docks_count AS dock_count,
         ROUND(SAFE_DIVIDE(
             SAFE_DIVIDE(d.dep_total_rides, d.dep_days_with_rides),
             ds.docks_count
@@ -298,6 +412,7 @@ def load_bottom_40_stations():
     """
     return get_client().query(sql).to_dataframe()
 
+# 5b. Hourly Profile Query for Low-Demand Stations (load_low_rides_hourly_profiles)
 
 @st.cache_data(ttl=3600)
 def load_low_rides_hourly_profiles(station_names):
@@ -367,6 +482,7 @@ def load_low_rides_hourly_profiles(station_names):
     )
     return get_client().query(sql, job_config=job_config).to_dataframe()
 
+# 5c. Weekday vs. Weekend Period Profile Query (load_low_rides_period_profiles)
 
 @st.cache_data(ttl=3600)
 def load_low_rides_period_profiles(bottom_station_names):
@@ -438,20 +554,20 @@ def load_low_rides_period_profiles(bottom_station_names):
         SELECT station_name, day, hour, departures, arrivals, period AS period_group
         FROM hourly_totals
     ),
-    dock_counts AS (
-        SELECT name AS station_name, docks_count
+    dock_count AS (
+        SELECT name AS station_name, docks_count AS dock_count
         FROM `{PROJECT}.{DATASET}.dim_stations`
     )
     SELECT
         c.station_name,
         c.period_group AS period,
-        ANY_VALUE(d.docks_count) AS docks_count,
+        ANY_VALUE(d.dock_count) AS dock_count,
         ROUND(SAFE_DIVIDE(SUM(c.departures), COUNT(DISTINCT c.day)), 1) AS dep_avg_daily,
         ROUND(SAFE_DIVIDE(SUM(c.arrivals), COUNT(DISTINCT c.day)), 1) AS arr_avg_daily,
         MAX(c.departures) AS dep_max_hourly,
         MAX(c.arrivals) AS arr_max_hourly
     FROM combined c
-    LEFT JOIN dock_counts d USING (station_name)
+    LEFT JOIN dock_count d USING (station_name)
     GROUP BY c.station_name, c.period_group
     """
     cfg = bigquery.QueryJobConfig(
@@ -462,206 +578,464 @@ def load_low_rides_period_profiles(bottom_station_names):
     return get_client().query(sql, job_config=cfg).to_dataframe()
 
 
-@st.cache_data(ttl=3600)
-def load_morning_rebalancing():
-    sql = rf"""
-    SELECT
-        r.station_key,
-        r.station_name AS station,
-        r.avg_morning_net_outflow AS avg_net_departures,
-        r.pct_mornings_with_net_outflow,
-        r.dock_count,
-        r.net_outflow_pct_of_capacity
-    FROM `{PROJECT}.{DATASET}.weekday_morning_rebalancing` AS r
-    WHERE r.avg_morning_net_outflow > 0
-      AND EXISTS (
-          SELECT 1
-          FROM `{PROJECT}.{DATASET}.dim_stations` AS d
-          WHERE NULLIF(
-              REGEXP_REPLACE(REGEXP_REPLACE(TRIM(d.name), r'\s+', ' '), r'\s+,', ','),
-              ''
-          ) = NULLIF(
-              REGEXP_REPLACE(REGEXP_REPLACE(TRIM(r.station_name), r'\s+', ' '), r'\s+,', ','),
-              ''
-          )
-      )
-    ORDER BY r.avg_morning_net_outflow DESC, r.station_key
-    LIMIT 20
-    """
-    return get_client().query(sql).to_dataframe()
+# ==============================================================================
+# 6. REBALANCING & 24-HOUR COMMUTER FLOW QUERIES
+# ==============================================================================
 
 
 @st.cache_data(ttl=3600)
-def load_morning_hourly_flows(station_key):
+def load_rebalancing_data(rush_window: str) -> pd.DataFrame:
+    if rush_window == "Morning Rush (08:00–10:00)":
+        sql = rf"""
+        WITH clean_stations AS (
+            SELECT
+                NULLIF(
+                    REGEXP_REPLACE(REGEXP_REPLACE(TRIM(name), r'\s+', ' '), r'\s+,', ','),
+                    ''
+                ) AS clean_name,
+                ANY_VALUE(latitude) AS latitude,
+                ANY_VALUE(longitude) AS longitude
+            FROM `{PROJECT}.{DATASET}.dim_stations`
+            GROUP BY clean_name
+        )
+        SELECT
+            r.station_name AS station,
+            s.latitude,
+            s.longitude,
+            r.avg_morning_net_outflow AS avg_net_outflow,
+            r.pct_mornings_with_net_outflow AS pct_days_imbalanced,
+            CAST(NULL AS FLOAT64) AS pct_evenings_with_net_inflow,
+            r.dock_count,
+            r.net_outflow_pct_of_capacity
+        FROM `{PROJECT}.{DATASET}.weekday_morning_rebalancing` AS r
+        INNER JOIN clean_stations AS s
+            ON NULLIF(
+                REGEXP_REPLACE(REGEXP_REPLACE(TRIM(r.station_name), r'\s+', ' '), r'\s+,', ','),
+                ''
+            ) = s.clean_name
+        WHERE r.avg_morning_net_outflow IS NOT NULL
+        ORDER BY ABS(r.avg_morning_net_outflow) DESC, r.station_name
+        """
+    else:
+        # Evening Rush: 5:00 PM – 7:00 PM (london_hour IN 17, 18)
+        sql = rf"""
+        WITH clean_stations AS (
+            SELECT
+                NULLIF(
+                    REGEXP_REPLACE(REGEXP_REPLACE(TRIM(name), r'\s+', ' '), r'\s+,', ','),
+                    ''
+                ) AS clean_name,
+                ANY_VALUE(latitude) AS latitude,
+                ANY_VALUE(longitude) AS longitude,
+                ANY_VALUE(docks_count) AS dock_count
+            FROM `{PROJECT}.{DATASET}.dim_stations`
+            GROUP BY clean_name
+        ),
+        weekday_dates AS (
+            SELECT DISTINCT london_date
+            FROM `{PROJECT}.{DATASET}.station_hourly_flows`
+            WHERE EXTRACT(DAYOFWEEK FROM london_date) BETWEEN 2 AND 6
+        ),
+        evening_agg AS (
+            SELECT
+                station_name,
+                SAFE_DIVIDE(
+                    SUM(COALESCE(departures, 0) - COALESCE(arrivals, 0)),
+                    (SELECT COUNT(*) FROM weekday_dates)
+                ) AS avg_evening_net_outflow,
+                SAFE_DIVIDE(
+                    COUNT(DISTINCT IF(departures > arrivals, london_date, NULL)),
+                    (SELECT COUNT(*) FROM weekday_dates)
+                ) * 100 AS pct_evenings_with_net_outflow,
+                SAFE_DIVIDE(
+                    COUNT(DISTINCT IF(arrivals > departures, london_date, NULL)),
+                    (SELECT COUNT(*) FROM weekday_dates)
+                ) * 100 AS pct_evenings_with_net_inflow
+            FROM `{PROJECT}.{DATASET}.station_hourly_flows`
+            WHERE london_hour IN (17, 18)
+              AND EXTRACT(DAYOFWEEK FROM london_date) BETWEEN 2 AND 6
+            GROUP BY station_name
+        )
+        SELECT
+            e.station_name AS station,
+            s.latitude,
+            s.longitude,
+            e.avg_evening_net_outflow AS avg_net_outflow,
+            e.pct_evenings_with_net_outflow AS pct_days_imbalanced,
+            e.pct_evenings_with_net_inflow,
+            s.dock_count,
+            SAFE_DIVIDE(e.avg_evening_net_outflow, NULLIF(s.dock_count, 0)) * 100 AS net_outflow_pct_of_capacity
+        FROM evening_agg AS e
+        INNER JOIN clean_stations AS s
+            ON NULLIF(
+                REGEXP_REPLACE(REGEXP_REPLACE(TRIM(e.station_name), r'\s+', ' '), r'\s+,', ','),
+                ''
+            ) = s.clean_name
+        WHERE ABS(e.avg_evening_net_outflow) > 0.5
+        ORDER BY ABS(e.avg_evening_net_outflow) DESC, e.station_name
+        """
+    df = get_client().query(sql).to_dataframe()
+    df["docks_count"] = df["dock_count"]
+    df["avg_net_flow"] = -df["avg_net_outflow"]  # Arrivals - Departures
+    return df
+
+
+@st.cache_data(ttl=3600)
+def load_morning_rebalancing() -> pd.DataFrame:
+    """Backward-compatible helper for Morning Rush KPI cards."""
+    return load_rebalancing_data("Morning Rush (08:00–10:00)")
+
+
+@st.cache_data(ttl=3600)
+def load_evening_rebalancing() -> pd.DataFrame:
+    """Backward-compatible helper for Evening Rush KPI cards."""
+    return load_rebalancing_data("Evening Rush (17:00–19:00)")
+
+
+@st.cache_data(ttl=3600)
+def load_24h_weekday_profile(station_names: list[str]) -> pd.DataFrame:
     sql = f"""
     WITH hourly AS (
-        SELECT station_key, london_date, london_hour, departures, arrivals
+        SELECT station_name, london_date, london_hour, departures, arrivals
         FROM `{PROJECT}.{DATASET}.station_hourly_flows`
+        WHERE station_name IN UNNEST(@station_names)
     ),
-    station_period AS (
-        SELECT MIN(london_date) AS first_date, MAX(london_date) AS last_date
+    station_periods AS (
+        SELECT
+            station_name,
+            MIN(london_date) AS first_date,
+            MAX(london_date) AS last_date
         FROM hourly
-        WHERE station_key = @station_key
+        GROUP BY station_name
     ),
-    weekday_dates AS (
-        SELECT DISTINCT h.london_date
-        FROM hourly AS h
-        CROSS JOIN station_period AS p
-        WHERE h.london_date BETWEEN p.first_date AND p.last_date
-          AND EXTRACT(DAYOFWEEK FROM h.london_date) BETWEEN 2 AND 6
+    all_weekdays AS (
+        SELECT DISTINCT london_date
+        FROM `{PROJECT}.{DATASET}.station_hourly_flows`
+        WHERE EXTRACT(DAYOFWEEK FROM london_date) BETWEEN 2 AND 6
+    ),
+    station_weekdays AS (
+        SELECT
+            p.station_name,
+            d.london_date
+        FROM station_periods AS p
+        INNER JOIN all_weekdays AS d
+            ON d.london_date BETWEEN p.first_date AND p.last_date
     )
     SELECT
-        peak_hour AS london_hour,
+        sw.station_name AS station,
+        hr AS london_hour,
+        SAFE_DIVIDE(SUM(COALESCE(h.departures, 0)), COUNT(DISTINCT sw.london_date)) AS avg_departures,
+        SAFE_DIVIDE(SUM(COALESCE(h.arrivals, 0)), COUNT(DISTINCT sw.london_date)) AS avg_arrivals,
         SAFE_DIVIDE(
-            SUM(COALESCE(h.departures, 0)), COUNT(DISTINCT d.london_date)
-        ) AS avg_departures,
-        SAFE_DIVIDE(
-            SUM(COALESCE(h.arrivals, 0)), COUNT(DISTINCT d.london_date)
-        ) AS avg_arrivals
-    FROM weekday_dates AS d
-    CROSS JOIN UNNEST([7, 8, 9]) AS peak_hour
+            SUM(COALESCE(h.arrivals, 0) - COALESCE(h.departures, 0)),
+            COUNT(DISTINCT sw.london_date)
+        ) AS avg_net_flow
+    FROM station_weekdays AS sw
+    CROSS JOIN UNNEST(GENERATE_ARRAY(0, 23)) AS hr
     LEFT JOIN hourly AS h
-        ON h.station_key = @station_key
-       AND h.london_date = d.london_date
-       AND h.london_hour = peak_hour
-    GROUP BY peak_hour
-    ORDER BY peak_hour
+        ON h.station_name = sw.station_name
+       AND h.london_date = sw.london_date
+       AND h.london_hour = hr
+    GROUP BY sw.station_name, hr
+    ORDER BY sw.station_name, hr
     """
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
-            bigquery.ScalarQueryParameter("station_key", "STRING", station_key)
+            bigquery.ArrayQueryParameter("station_names", "STRING", station_names)
         ]
     )
     return get_client().query(sql, job_config=job_config).to_dataframe()
 
 
-@st.cache_data(ttl=3600)
-def load_evening_rebalancing():
-    sql = rf"""
-    SELECT
-        r.station_key,
-        r.station_name AS station,
-        -r.avg_evening_net_outflow AS avg_net_arrivals,
-        r.pct_evenings_with_net_inflow,
-        r.dock_count,
-        r.weekday_evenings
-    FROM `{PROJECT}.{DATASET}.weekday_evening_rebalancing` AS r
-    WHERE r.avg_evening_net_outflow < 0
-      AND EXISTS (
-          SELECT 1
-          FROM `{PROJECT}.{DATASET}.dim_stations` AS d
-          WHERE NULLIF(
-              REGEXP_REPLACE(REGEXP_REPLACE(TRIM(d.name), r'\s+', ' '), r'\s+,', ','),
-              ''
-          ) = NULLIF(
-              REGEXP_REPLACE(REGEXP_REPLACE(TRIM(r.station_name), r'\s+', ' '), r'\s+,', ','),
-              ''
-          )
-      )
-    ORDER BY avg_net_arrivals DESC, r.station_key
-    LIMIT 20
-    """
-    return get_client().query(sql).to_dataframe()
+# ==============================================================================
+# PAGE 3 RENDER FUNCTION
+# ==============================================================================
+def render_rebalancing():
+    st.header("Peak-Hour Rebalancing & Dock Bottlenecks")
 
+    st.caption("Measures directional imbalance—high-traffic commuter hubs where bikes pile up or empty out during rush hours, requiring van redistribution.")
 
-@st.cache_data(ttl=3600)
-def load_daily_morning_flows(station_key):
-    sql = f"""
-    WITH hourly AS (
-        SELECT station_key, london_date, london_hour, departures, arrivals
-        FROM `{PROJECT}.{DATASET}.station_hourly_flows`
-        WHERE london_date >= DATE '2021-01-01'
-          AND london_date < DATE '2023-01-01'
-    ),
-    station_period AS (
-        SELECT MIN(london_date) AS first_date, MAX(london_date) AS last_date
-        FROM hourly
-        WHERE station_key = @station_key
-    ),
-    observed_weekdays AS (
-        SELECT DISTINCT h.london_date
-        FROM hourly AS h
-        CROSS JOIN station_period AS p
-        WHERE h.london_date BETWEEN p.first_date AND p.last_date
-          AND EXTRACT(DAYOFWEEK FROM h.london_date) BETWEEN 2 AND 6
-    ),
-    morning_flows AS (
-        SELECT
-            london_date,
-            SUM(departures) - SUM(arrivals) AS net_departures
-        FROM hourly
-        WHERE station_key = @station_key
-          AND london_hour BETWEEN 7 AND 9
-        GROUP BY london_date
+    tab_am, tab_pm = st.tabs(
+        ["Morning Rush (08:00–10:00)", "Evening Rush (17:00–19:00)"]
     )
-    SELECT
-        d.london_date,
-        EXTRACT(YEAR FROM d.london_date) AS year,
-        COALESCE(m.net_departures, 0) AS net_departures
-    FROM observed_weekdays AS d
-    LEFT JOIN morning_flows AS m USING (london_date)
-    ORDER BY london_date
-    """
 
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("station_key", "STRING", station_key)
-        ]
-    )
-    return get_client().query(sql, job_config=job_config).to_dataframe()
+    def _render_rush_tab(rush_window: str, key_prefix: str):
+        flow_focus = st.segmented_control(
+            "Bottleneck View",
+            options=[
+                "Both (Deficit & Surplus)",
+                "Emptying Only (Deficit)",
+                "Overflowing Only (Surplus)",
+            ],
+            default="Both (Deficit & Surplus)",
+            key=f"{key_prefix}_flow_focus",
+        )
 
+        rebal_df = load_rebalancing_data(rush_window).copy()
+        # Convert avg_net_outflow (Departures - Arrivals) to avg_net_flow (Arrivals - Departures)
+        rebal_df["avg_net_flow"] = -rebal_df["avg_net_outflow"]
 
-@st.cache_data(ttl=3600)
-def load_evening_hourly_flows(station_key):
-    sql = f"""
-    WITH hourly AS (
-        SELECT station_key, london_date, london_hour, departures, arrivals
-        FROM `{PROJECT}.{DATASET}.station_hourly_flows`
-        WHERE EXTRACT(YEAR FROM london_date) IN (2021, 2022)
-    ),
-    station_period AS (
-        SELECT MIN(london_date) AS first_date, MAX(london_date) AS last_date
-        FROM hourly
-        WHERE station_key = @station_key
-    ),
-    observed_weekdays AS (
-        SELECT DISTINCT h.london_date
-        FROM hourly AS h
-        CROSS JOIN station_period AS p
-        WHERE h.london_date BETWEEN p.first_date AND p.last_date
-          AND EXTRACT(DAYOFWEEK FROM h.london_date) BETWEEN 2 AND 6
-    ),
-    evening_flows AS (
-        SELECT
-            london_date,
-            london_hour,
-            SUM(arrivals) AS arrivals,
-            SUM(departures) AS departures
-        FROM hourly
-        WHERE station_key = @station_key
-          AND london_hour BETWEEN 17 AND 19
-        GROUP BY london_date, london_hour
-    )
-    SELECT
-        d.london_date,
-        EXTRACT(YEAR FROM d.london_date) AS year,
-        peak_hour AS london_hour,
-        COALESCE(e.arrivals, 0) AS arrivals,
-        COALESCE(e.departures, 0) AS departures
-    FROM observed_weekdays AS d
-    CROSS JOIN UNNEST([17, 18, 19]) AS peak_hour
-    LEFT JOIN evening_flows AS e
-        ON e.london_date = d.london_date
-       AND e.london_hour = peak_hour
-    ORDER BY d.london_date, peak_hour
-    """
+        # ======================================================================
+        # TOP ROW: Left = Top 10 Horizontal Bar Chart | Right = Station Map
+        # ======================================================================
+        col_left, col_right = st.columns([1.15, 1])
 
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("station_key", "STRING", station_key)
-        ]
-    )
-    return get_client().query(sql, job_config=job_config).to_dataframe()
+        with col_left:
+            st.subheader("Top 10 Bottleneck Stations (Avg Net Flow)")
+
+            if flow_focus == "Emptying Only (Deficit)":
+                bar_df = rebal_df.nsmallest(10, "avg_net_flow").copy()
+            elif flow_focus == "Overflowing Only (Surplus)":
+                bar_df = rebal_df.nlargest(10, "avg_net_flow").copy()
+            else:
+                bar_df = pd.concat(
+                    [
+                        rebal_df.nlargest(5, "avg_net_flow"),
+                        rebal_df.nsmallest(5, "avg_net_flow"),
+                    ]
+                ).drop_duplicates("station")
+
+            bar_df["status"] = bar_df["avg_net_flow"].apply(
+                lambda x: "Surplus (Overflowing)" if x > 0 else "Deficit (Emptying)"
+            )
+
+            bar_chart = (
+                alt.Chart(bar_df)
+                .mark_bar(cornerRadiusEnd=4)
+                .encode(
+                    x=alt.X(
+                        "avg_net_flow:Q",
+                        title="Avg Net Flow (Arrivals − Departures)",
+                    ),
+                    y=alt.Y("station:N", sort="x", title=None),
+                    color=alt.Color(
+                        "status:N",
+                        scale=alt.Scale(
+                            domain=["Surplus (Overflowing)", "Deficit (Emptying)"],
+                            range=["#0EA5E9", "#EF4444"],
+                        ),
+                        legend=alt.Legend(orient="top", title=None),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("station:N", title="Station"),
+                        alt.Tooltip("avg_net_flow:Q", title="Avg Net Flow", format="+.1f"),
+                        alt.Tooltip("dock_count:Q", title="Dock Count"),
+                        alt.Tooltip(
+                            "net_outflow_pct_of_capacity:Q",
+                            title="Outflow % Capacity",
+                            format="+.1f",
+                        ),
+                        alt.Tooltip(
+                            "pct_days_imbalanced:Q",
+                            title="% Weekdays w/ Net Outflow",
+                            format=".1f",
+                        ),
+                    ],
+                )
+                .properties(height=420)
+            )
+            st.altair_chart(bar_chart, use_container_width=True)
+
+        with col_right:
+            st.subheader("Spatial Distribution of Dock Imbalance")
+
+            map_df = rebal_df.dropna(subset=["latitude", "longitude"]).copy()
+            max_abs = max(map_df["avg_net_flow"].abs().max(), 0.1)
+            map_df["dot_radius"] = 55 + (map_df["avg_net_flow"].abs() / max_abs) * 240
+            map_df["dot_color"] = map_df["avg_net_flow"].apply(
+                lambda x: [14, 165, 233, 210] if x > 0 else [239, 68, 68, 210]
+            )
+            map_df["tooltip_text"] = map_df.apply(
+                lambda r: (
+                    f"{r['station']}\n"
+                    f"Avg Net Flow: {r['avg_net_flow']:+.1f} bikes\n"
+                    + (
+                        f"Dock Capacity: {int(r['dock_count'])} docks ({r['net_outflow_pct_of_capacity']:+.1f}% outflow)"
+                        if pd.notna(r["dock_count"])
+                        and pd.notna(r["net_outflow_pct_of_capacity"])
+                        else "Dock Capacity: N/A"
+                    )
+                ),
+                axis=1,
+            )
+
+            st.markdown(
+                """
+                <div style="display:flex; gap:18px; flex-wrap:wrap; font-size:0.85rem; margin-bottom:6px;">
+                    <span><b style="color:#EF4444;">●</b> <b>Deficit</b> (needs bikes dropped off)</span>
+                    <span><b style="color:#0EA5E9;">●</b> <b>Surplus</b> (needs bikes cleared out)</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            st.pydeck_chart(
+                pdk.Deck(
+                    layers=[
+                        pdk.Layer(
+                            "ScatterplotLayer",
+                            map_df,
+                            get_position=["longitude", "latitude"],
+                            get_radius="dot_radius",
+                            get_fill_color="dot_color",
+                            pickable=True,
+                        )
+                    ],
+                    initial_view_state=pdk.ViewState(
+                        latitude=51.51, longitude=-0.12, zoom=11.2, pitch=0
+                    ),
+                    map_style="light",
+                    tooltip={"text": "{tooltip_text}"},
+                ),
+                use_container_width=True,
+            )
+
+        # Dynamic key finding right below the Top 10 Bar Chart & Map row
+        top_deficit = rebal_df.nsmallest(1, "avg_net_flow").iloc[0]
+        top_surplus = rebal_df.nlargest(1, "avg_net_flow").iloc[0]
+        show_key_finding(
+            f"**Key finding:** During {rush_window.lower()}, **{top_deficit['station']}** suffers the steepest dock deficit "
+            f"(**{top_deficit['avg_net_flow']:+.1f} bikes/window**), while **{top_surplus['station']}** absorbs the "
+            f"largest surplus (**{top_surplus['avg_net_flow']:+.1f} bikes/window**)."
+        )
+
+        st.divider()
+
+        # ======================================================================
+        # MIDDLE ROW (Full Width): 24-Hour Weekday Net Flow Profile
+        # ======================================================================
+        st.subheader("24-Hour Weekday Net Flow Profile (AM-to-PM Directional Flip)")
+
+        default_stations = (
+            pd.concat(
+                [
+                    rebal_df.nsmallest(2, "avg_net_flow"),
+                    rebal_df.nlargest(2, "avg_net_flow"),
+                ]
+            )
+            .drop_duplicates("station")["station"]
+            .tolist()
+        )
+
+        selected_stations = st.multiselect(
+            "Compare Weekday Hourly Net Flow Across Stations",
+            options=rebal_df["station"].tolist(),
+            default=default_stations,
+            max_selections=6,
+            key=f"{key_prefix}_stations_multiselect",
+        )
+
+        if selected_stations:
+            hourly_profile_df = load_24h_weekday_profile(selected_stations)
+
+            zero_line = (
+                alt.Chart(pd.DataFrame({"y": [0]}))
+                .mark_rule(strokeDash=[4, 4], color="#64748B")
+                .encode(y="y:Q")
+            )
+
+            line_chart = (
+                alt.Chart(hourly_profile_df)
+                .mark_line(point=True, strokeWidth=2.5)
+                .encode(
+                    x=alt.X("london_hour:O", title="Hour of Day (London Time)"),
+                    y=alt.Y(
+                        "avg_net_flow:Q",
+                        title="Avg Net Flow / Hr (Arrivals − Departures)",
+                    ),
+                    color=alt.Color(
+                        "station:N", legend=alt.Legend(orient="top", title=None)
+                    ),
+                    tooltip=[
+                        alt.Tooltip("station:N", title="Station"),
+                        alt.Tooltip("london_hour:O", title="Hour"),
+                        alt.Tooltip(
+                            "avg_departures:Q", title="Avg Departures", format=".1f"
+                        ),
+                        alt.Tooltip(
+                            "avg_arrivals:Q", title="Avg Arrivals", format=".1f"
+                        ),
+                        alt.Tooltip(
+                            "avg_net_flow:Q", title="Avg Net Flow", format="+.1f"
+                        ),
+                    ],
+                )
+                .properties(height=340)
+            )
+
+            st.altair_chart(zero_line + line_chart, use_container_width=True)
+
+        if rush_window == "Morning Rush (08:00–10:00)":
+            show_key_finding(
+                "**Key finding:** Major rail terminals (such as **Waterloo** and **King's Cross**) "
+                "experience sharp net **deficits** between **08:00–10:00** as commuters arrive by train "
+                "and empty docks for last-mile rides, before flipping to net **surpluses** during the evening return."
+            )
+        else:
+            show_key_finding(
+                "**Key finding:** Central employment hubs and rail terminals invert their morning direction "
+                "between **17:00–19:00**—stations that emptied in the morning rapidly **overflow** with returning "
+                "commuters, requiring pre-evening dock clearance."
+            )
+
+        st.divider()
+
+        # ======================================================================
+        # BOTTOM ROW (Full Width): Top 20 Stations Dispatch Table + CSV Export
+        # ======================================================================
+        st.subheader(f"Top 20 Priority Rebalancing Stations — {rush_window}")
+
+        top20_df = rebal_df.head(20).copy()
+        top20_df["Action Needed"] = top20_df["avg_net_flow"].apply(
+            lambda x: "Drop Off Bikes (Deficit)" if x < 0 else "Clear Bikes (Surplus)"
+        )
+
+        dispatch_table = top20_df[
+            [
+                "station",
+                "Action Needed",
+                "avg_net_flow",
+                "dock_count",
+                "net_outflow_pct_of_capacity",
+                "pct_days_imbalanced",
+            ]
+        ].rename(
+            columns={
+                "station": "Station Name",
+                "avg_net_flow": "Avg Net Flow",
+                "dock_count": "Dock Count",
+                "net_outflow_pct_of_capacity": "Outflow % of Capacity",
+                "pct_days_imbalanced": "% Weekdays w/ Net Outflow",
+            }
+        )
+
+        st.dataframe(
+            dispatch_table,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Avg Net Flow": st.column_config.NumberColumn(format="%+.1f"),
+                "Dock Count": st.column_config.NumberColumn(format="%d"),
+                "Outflow % of Capacity": st.column_config.NumberColumn(format="%+.1f%%"),
+                "% Weekdays w/ Net Outflow": st.column_config.NumberColumn(format="%.1f%%"),
+            },
+        )
+
+        st.download_button(
+            label="Download Dispatch Priority CSV",
+            data=dispatch_table.to_csv(index=False).encode("utf-8"),
+            file_name=f"rebalancing_top20_{key_prefix}.csv",
+            mime="text/csv",
+            key=f"{key_prefix}_download_csv",
+        )
+
+    with tab_am:
+        _render_rush_tab("Morning Rush (08:00–10:00)", key_prefix="am_08_10")
+
+    with tab_pm:
+        _render_rush_tab("Evening Rush (17:00–19:00)", key_prefix="pm_17_19")
+
+# 7. DATA QUALITY: MISSING BIKE IDS & UNRETURNED HIRES
 
 
 @st.cache_data(ttl=3600)
@@ -844,20 +1218,42 @@ def load_top_unreturned_stations():
     return get_client().query(sql).to_dataframe()
 
 
-def render_summary():
-    st.title("London bike hire summary")
-    st.caption(
-        "Summary of the dashboard views. Data: 2017–2022"
-    )
+# ==============================================================================
+# 7. PAGE RENDERERS (SUMMARY, NETWORK, REBALANCING, LOW-DEMAND)
+# ==============================================================================
 
+
+def render_summary():
+    st.title("London Bike Hire: Demand, Rebalancing & Dock Utilisation (2017–2022)")
+    st.header("Executive Summary")
+    st.caption("Network baseline, peak bottlenecks & operational value")
     annual_summary = load_summary_annual()
     if annual_summary.empty:
         st.info("No hire data is available for 2017–2022.")
         return
 
+    # --- 1. 2017–2022 Baseline KPIs ---
     total_hires = int(annual_summary["total_hires"].sum())
-    st.subheader("Overview")
-    st.metric("Total hires", f"{total_hires:,}")
+    unreturned_hires = int(annual_summary["unreturned_hires"].sum())
+    unreturned_pct = (unreturned_hires / total_hires * 100) if total_hires else 0
+    busiest_year = annual_summary.loc[annual_summary["total_hires"].idxmax()]
+
+    kpi1, kpi2, kpi3 = st.columns(3)
+    kpi1.metric("Total Hires", f"{total_hires:,}")
+    kpi2.metric(
+        "Peak Year Volume",
+        f"{int(busiest_year['total_hires']):,}",
+        delta=f"Year {int(busiest_year['year'])}",
+        delta_color="off",
+    )
+    kpi3.metric(
+        "Unreturned Share",
+        f"{unreturned_pct:.3f}%",
+        delta=f"{unreturned_hires:,} unreturned",
+        delta_color="off",
+    )
+
+    # --- 2. Annual Growth Bar Chart ---
     hires_chart = (
         alt.Chart(annual_summary)
         .mark_bar(color="#2563EB")
@@ -869,263 +1265,86 @@ def render_summary():
                 alt.Tooltip("total_hires:Q", title="Hires", format=","),
             ],
         )
-        .properties(height=320)
+        .properties(height=280)
     )
     st.altair_chart(hires_chart, width="stretch")
-    busiest_year = annual_summary.loc[annual_summary["total_hires"].idxmax()]
-    show_key_finding(
-        f"**Key finding:** {int(busiest_year['year'])} had the most hires, "
-        f"with {int(busiest_year['total_hires']):,}."
-    )
 
-    st.subheader("Low rides")
-    low_rides = load_bottom_40_stations()
-    if low_rides.empty:
-        st.info("No low-demand station data is available.")
-    else:
-        lowest_demand = low_rides.iloc[0]
-        low_metric1, low_metric2, low_metric3 = st.columns(3)
-        low_metric1.metric("Stations analyzed", f"{len(low_rides):,}")
-        low_metric2.metric(
-            "Lowest active-day average",
-            f"{lowest_demand['avg_rides_per_active_day']:.1f} rides",
-        )
-        low_metric3.metric(
-            "Lowest-demand station",
-            str(lowest_demand["station_name"]),
-        )
-
-        low_rides_chart_data = low_rides.head(10).copy()
-        low_rides_chart = (
-            alt.Chart(low_rides_chart_data)
-            .mark_bar(color="#E76F51")
-            .encode(
-                x=alt.X(
-                    "avg_rides_per_active_day:Q",
-                    title="Average rides per active day",
-                ),
-                y=alt.Y(
-                    "station_name:N",
-                    sort=low_rides_chart_data["station_name"].tolist(),
-                    title=None,
-                ),
-                tooltip=[
-                    alt.Tooltip("station_name:N", title="Station"),
-                    alt.Tooltip(
-                        "avg_rides_per_active_day:Q",
-                        title="Avg rides per active day",
-                        format=".1f",
-                    ),
-                    alt.Tooltip(
-                        "share_days_with_rides:Q",
-                        title="Days with rides (%)",
-                        format=".1%",
-                    ),
-                ],
-            )
-            .properties(height=330)
-        )
-        st.altair_chart(low_rides_chart, width="stretch")
-        show_key_finding(
-            f"**Key finding:** {lowest_demand['station_name']} has the lowest "
-            f"active-day demand ({lowest_demand['avg_rides_per_active_day']:.1f} "
-            "rides); the chart shows the bottom10 lowest-demand stations."
-        )
-
-    st.subheader("Rebalancing")
+    # --- 3. Operational Snapshot Cards ---
     morning_ranking = load_morning_rebalancing()
     evening_ranking = load_evening_rebalancing()
-    morning_column, evening_column = st.columns(2)
+    low_rides = load_bottom_40_stations()
 
-    with morning_column:
-        st.markdown("**Weekday morning net outflow**")
-        if morning_ranking.empty:
-            st.info("No positive morning net-outflow stations were found.")
-        else:
-            morning_top = morning_ranking.head(5).copy()
-            morning_chart = (
-                alt.Chart(morning_top)
-                .mark_bar(color="#2563EB")
-                .encode(
-                    x=alt.X(
-                        "avg_net_departures:Q",
-                        title="Avg net departures per morning",
-                    ),
-                    y=alt.Y(
-                        "station:N",
-                        sort=morning_top["station"].tolist(),
-                        title=None,
-                    ),
-                    tooltip=[
-                        alt.Tooltip("station:N", title="Station"),
-                        alt.Tooltip(
-                            "avg_net_departures:Q",
-                            title="Avg net departures",
-                            format=".1f",
-                        ),
-                        alt.Tooltip(
-                            "pct_mornings_with_net_outflow:Q",
-                            title="Mornings with net outflow (%)",
-                            format=".1f",
-                        ),
-                    ],
+    snap1, snap2, snap3 = st.columns(3)
+
+    with snap1:
+        with st.container(border=True):
+            st.caption("Top Morning Outflow (08:00–10:00)")
+            if not morning_ranking.empty:
+                top_am = morning_ranking.nlargest(1, "avg_net_outflow").iloc[0]
+                st.metric(
+                    str(top_am["station"]),
+                    f"{top_am['avg_net_outflow']:.1f} net dep/AM",
+                    delta=f"{top_am['pct_days_imbalanced']:.1f}% of mornings",
+                    delta_color="off",
                 )
-                .properties(height=250)
-            )
-            st.altair_chart(morning_chart, width="stretch")
-            top_morning = morning_top.iloc[0]
-            show_key_finding(
-                f"**Key finding:** {top_morning['station']} leads with "
-                f"{top_morning['avg_net_departures']:.1f} average net "
-                "departures per weekday morning."
-            )
 
-    with evening_column:
-        st.markdown("**Weekday evening net inflow**")
-        if evening_ranking.empty:
-            st.info("No positive evening net-inflow stations were found.")
-        else:
-            evening_top = evening_ranking.head(5).copy()
-            evening_chart = (
-                alt.Chart(evening_top)
-                .mark_bar(color="#059669")
-                .encode(
-                    x=alt.X(
-                        "avg_net_arrivals:Q",
-                        title="Avg net arrivals per evening",
-                    ),
-                    y=alt.Y(
-                        "station:N",
-                        sort=evening_top["station"].tolist(),
-                        title=None,
-                    ),
-                    tooltip=[
-                        alt.Tooltip("station:N", title="Station"),
-                        alt.Tooltip(
-                            "avg_net_arrivals:Q",
-                            title="Avg net arrivals",
-                            format=".1f",
-                        ),
-                        alt.Tooltip(
-                            "pct_evenings_with_net_inflow:Q",
-                            title="Evenings with net inflow (%)",
-                            format=".1f",
-                        ),
-                    ],
+    with snap2:
+        with st.container(border=True):
+            st.caption("Top Evening Inflow (17:00–19:00)")
+            if not evening_ranking.empty:
+                top_pm = evening_ranking.nlargest(1, "avg_net_flow").iloc[0]
+                st.metric(
+                    str(top_pm["station"]),
+                    f"{top_pm['avg_net_flow']:.1f} net arr/PM",
+                    delta=f"{top_pm['pct_evenings_with_net_inflow']:.1f}% of evenings",
+                    delta_color="off",
                 )
-                .properties(height=250)
-            )
-            st.altair_chart(evening_chart, width="stretch")
-            top_evening = evening_top.iloc[0]
-            show_key_finding(
-                f"**Key finding:** {top_evening['station']} leads with "
-                f"{top_evening['avg_net_arrivals']:.1f} average net arrivals "
-                "per weekday evening."
-            )
 
-    st.subheader("Missing bikes")
-    missing_ids = int(annual_summary["missing_bike_id_hires"].sum())
-    unreturned_hires = int(annual_summary["unreturned_hires"].sum())
-    missing_id_unreturned = int(
-        annual_summary["missing_id_unreturned_hires"].sum()
-    )
-    missing_metric1, missing_metric2, missing_metric3 = st.columns(3)
-    missing_metric1.metric("Unreturned hires", f"{unreturned_hires:,}")
-    missing_metric2.metric("Missing bike IDs", f"{missing_ids:,}")
-    missing_metric3.metric(
-        "Missing bike ID share",
-        f"{100 * missing_ids / total_hires:.6f}%",
-    )
-
-    unreturned_chart = (
-        alt.Chart(annual_summary)
-        .mark_bar(color="#E76F51")
-        .encode(
-            x=alt.X("year:O", title="Start year"),
-            y=alt.Y("unreturned_hires:Q", title="Unreturned hires"),
-            tooltip=[
-                alt.Tooltip("year:O", title="Year"),
-                alt.Tooltip(
-                    "unreturned_hires:Q",
-                    title="Unreturned hires",
-                    format=",",
-                ),
-                alt.Tooltip(
-                    "missing_bike_id_hires:Q",
-                    title="Missing bike IDs",
-                    format=",",
-                ),
-            ],
-        )
-        .properties(height=320)
-    )
-    st.altair_chart(unreturned_chart, width="stretch")
-    peak_unreturned_year = annual_summary.loc[
-        annual_summary["unreturned_hires"].idxmax()
-    ]
-    missing_id_finding = (
-        f"All {missing_ids:,} hires with missing bike IDs also have an "
-        "Unreturned end station."
-        if missing_ids == missing_id_unreturned
-        else f"{missing_id_unreturned:,} of {missing_ids:,} hires with missing "
-        "bike IDs have an Unreturned end station."
-    )
-    show_key_finding(
-        f"**Key finding:** Unreturned hires peaked in "
-        f"{int(peak_unreturned_year['year'])} "
-        f"({int(peak_unreturned_year['unreturned_hires']):,}). "
-        f"{missing_id_finding}"
-    )
-
-    st.dataframe(
-        annual_summary.rename(columns={
-            "year": "Year",
-            "total_hires": "Total hires",
-            "missing_bike_id_hires": "Missing bike IDs",
-            "unreturned_hires": "Unreturned hires",
-            "missing_id_unreturned_hires": "Missing IDs marked Unreturned",
-        }),
-        width="stretch",
-        hide_index=True,
-    )
-
-    st.subheader("Business Value from analysis")
+    with snap3:
+        with st.container(border=True):
+            st.caption("Lowest-Demand Station")
+            if not low_rides.empty:
+                bottom_st = low_rides.iloc[0]
+                st.metric(
+                    str(bottom_st["station_name"]),
+                    f"{bottom_st['avg_rides_per_active_day']:.1f} rides/active day",
+                    delta=f"{bottom_st['share_days_with_rides'] * 100:.0f}% active days",
+                    delta_color="off",
+                )
+            else:
+                st.info("No stations with ≥ 365 open days found.")
+        
+    # --- 4. Business Value Takeaways ---
+    st.divider()
+    st.subheader("Business Value")
     st.markdown(
         """
-        - **:alarm_clock: Saves time:**
+- **:alarm_clock: Saves time:**
+  Station-level demand, corridor maps, and hourly flow summaries in **Network & Demand**
+  help operations teams prioritize **where and when** to review capacity or schedule
+  rebalancing, instead of relying on manual trip-by-trip analysis.
 
-          Station-level demand and hourly flow summaries help operations teams
-          prioritize **where and when** to review capacity or schedule bike
-          rebalancing, instead of relying on manual trip-by-trip analysis.
+- **:money_with_wings: Controls costs and supports revenue:**
+  Identifying underused capacity in **Low Demand Stations** and recurring supply-demand
+  imbalances in **Peak-Hour Rebalancing** **guides dock reallocation** and **bike positioning**,
+  helping avoid unnecessary capacity expansion while improving availability where demand is strongest.
 
-        - **:money_with_wings: Controls costs and supports revenue:**
+- **:briefcase: Supports company goals:**
+  Pairing this multi-year baseline with the operational deep-dives provides clear evidence for
+  **more reliable service**, **better operational decisions**, and a **smoother customer experience**.
 
-          Identifying underused capacity and recurring supply-demand imbalances
-          can **guide dock allocation** and **bike positioning**, helping avoid
-          unnecessary capacity expansion while improving bike availability where
-          demand is stronger.
-
-        - **:briefcase: Supports company goals:**
-
-          The demand, rebalancing, and data-quality views provide evidence for
-          **more reliable service**, **better operational decisions**, and a
-          **smoother customer experience**.
-
-        - **:bike: Missing data insights:**
-
-          The missing-bike and unreturned-bike analyses help identify
-          **data-quality issues** and **operational risks**, supporting better
-          **bike tracking** and **customer service**.
+- **:bike: Missing data insights:**
+  The unreturned-hire baseline here and the **Data Quality: Missing Bikes** view help identify
+  **data quality issues** and **operational risks**, supporting better **bike tracking** and
+  **customer service**.
         """
     )
 
-
 def render_overview():
-    st.title("Overview")
-    st.sidebar.header("Filters")
+    st.header("Network & Demand")
+    st.caption("Annual journey metrics, 3D route corridors & hourly demand rhythms")
 
     years = load_years()
-
     year_options = [int(year) for year in years["year"]]
 
     if not year_options:
@@ -1151,33 +1370,39 @@ def render_overview():
         unsafe_allow_html=True,
     )
 
-    selected_year = st.sidebar.selectbox(
-        "Year",
-        options=year_options,
-        index=len(year_options) - 2,
-        key="year_selector",
-    )
+    # --- 1. Page-Scoped Sidebar Filters ---
+    with st.sidebar.expander("Network & Demand Filters", expanded=True):
+        selected_year = st.selectbox(
+            "Year",
+            options=year_options,
+            index=max(len(year_options) - 2, 0),
+            key="year_selector",
+        )
+        top_n = st.slider(
+            "Max routes shown",
+            10,
+            500,
+            150,
+            key="overview_top_n",
+        )
+        active_station_count = st.slider(
+            "Most active stations shown",
+            1,
+            50,
+            20,
+            key="overview_active_stations",
+        )
 
-    top_n = st.sidebar.slider("Max routes shown", 10, 500, 150)
-
-    active_station_count = st.sidebar.slider(
-        "Most active stations shown", 1, 50, 20
-    )
-
+    # --- 2. Station Activity & Coordinates Prep ---
     stations = load_stations().copy()
-
     station_flows = load_station_flows(selected_year)
-
     stations = stations.merge(station_flows, on="station_name", how="left")
-
     stations[["from_journeys", "to_journeys"]] = stations[
         ["from_journeys", "to_journeys"]
     ].fillna(0)
-
     stations["tooltip_text"] = stations["station_name"]
 
     station_activity = stations["from_journeys"] + stations["to_journeys"]
-
     active_station_indexes = set(
         station_activity[station_activity > 0].nlargest(active_station_count).index
     )
@@ -1196,6 +1421,7 @@ def render_overview():
         most_active_station = most_active_station_row["station_name"]
         most_active_station_departures = most_active_station_row["from_journeys"]
         most_active_station_arrivals = most_active_station_row["to_journeys"]
+
         least_active_station_row = stations.loc[active_station_activity.idxmin()]
         least_active_station = least_active_station_row["station_name"]
         least_active_station_departures = least_active_station_row["from_journeys"]
@@ -1212,7 +1438,6 @@ def render_overview():
         least_active_station_activity = 0
 
     activity_range = station_activity.max() - station_activity.min()
-
     if activity_range:
         stations["station_radius"] = (
             10 + (station_activity - station_activity.min()) / activity_range * 70
@@ -1220,14 +1445,13 @@ def render_overview():
     else:
         stations["station_radius"] = 10
 
+    # --- 3. Routes & Arcs Prep ---
     routes = load_routes(selected_year, top_n)
-
     year_kpis = load_year_kpis(selected_year).iloc[0]
 
     same_station_routes = routes.loc[
         routes["start_station_name"] == routes["end_station_name"]
     ].copy()
-
     arc_routes = routes.loc[
         routes["start_station_name"] != routes["end_station_name"]
     ].copy()
@@ -1243,21 +1467,12 @@ def render_overview():
 
     same_station_journeys = (
         same_station_routes
-        .join(
-            station_coordinates.add_prefix("station_"),
-            on="start_station_name",
-        )
+        .join(station_coordinates.add_prefix("station_"), on="start_station_name")
         .dropna(subset=["station_latitude", "station_longitude"])
-        .join(
-            stations.set_index("station_name")[["station_radius"]],
-            on="start_station_name",
-        )
+        .join(stations.set_index("station_name")[["station_radius"]], on="start_station_name")
     )
 
-    same_station_journeys["loop_radius"] = (
-        same_station_journeys["station_radius"] + 8
-    )
-
+    same_station_journeys["loop_radius"] = same_station_journeys["station_radius"] + 8
     max_loop_journeys = same_station_journeys["journeys"].max()
 
     if not same_station_journeys.empty and max_loop_journeys > 0:
@@ -1299,9 +1514,7 @@ def render_overview():
         color_scale = arcs["journeys"]
 
     gray = (100, 100, 150)
-
     blue = (10, 50, 221)
-
     arcs["arc_color"] = color_scale.map(
         lambda value: [
             round(gray_channel + value * (blue_channel - gray_channel))
@@ -1309,26 +1522,18 @@ def render_overview():
         ] + [180]
     )
 
-    average_duration_s = year_kpis["average_duration_s"]
-    average_duration_label = "n/a"
-    if average_duration_s is not None and math.isfinite(float(average_duration_s)):
-        average_duration_label = f"{float(average_duration_s) / 60:.1f} min"
+    # --- 4. Duration KPI Formatting ---
+    def _format_minutes(seconds_val):
+        if seconds_val is not None and math.isfinite(float(seconds_val)):
+            return f"{float(seconds_val) / 60:.1f} min"
+        return "n/a"
 
-    median_duration_s = year_kpis["median_duration_s"]
-    median_duration_label = "n/a"
-    if median_duration_s is not None and math.isfinite(float(median_duration_s)):
-        median_duration_label = f"{float(median_duration_s) / 60:.1f} min"
+    average_duration_label = _format_minutes(year_kpis["average_duration_s"])
+    median_duration_label = _format_minutes(year_kpis["median_duration_s"])
+    minimum_duration_label = _format_minutes(year_kpis["minimum_duration_s"])
+    maximum_duration_label = _format_minutes(year_kpis["maximum_duration_s"])
 
-    minimum_duration_s = year_kpis["minimum_duration_s"]
-    minimum_duration_label = "n/a"
-    if minimum_duration_s is not None and math.isfinite(float(minimum_duration_s)):
-        minimum_duration_label = f"{float(minimum_duration_s) / 60:.1f} min"
-
-    maximum_duration_s = year_kpis["maximum_duration_s"]
-    maximum_duration_label = "n/a"
-    if maximum_duration_s is not None and math.isfinite(float(maximum_duration_s)):
-        maximum_duration_label = f"{float(maximum_duration_s) / 60:.1f} min"
-
+    # --- 5. Organized KPI Grid ---
     st.markdown(
         """
         <style>
@@ -1337,7 +1542,8 @@ def render_overview():
             text-align: center;
         }
         .st-key-overview-kpis [data-testid="stMetricLabel"],
-        .st-key-overview-kpis [data-testid="stMetricValue"] {
+        .st-key-overview-kpis [data-testid="stMetricValue"],
+        .st-key-overview-kpis [data-testid="stMetricDelta"] {
             display: flex;
             justify-content: center;
             text-align: center;
@@ -1348,136 +1554,304 @@ def render_overview():
             text-align: center;
             width: 100%;
         }
-        .st-key-overview-kpis [data-testid="stMetricDelta"] {
-            display: flex;
-            justify-content: center;
-            text-align: center;
-            width: 100%;
-        }
-        .st-key-most-active-station-kpi [data-testid="stMetricValue"],
-        .st-key-most-active-station-kpi [data-testid="stMetricValue"] *,
-        .st-key-least-active-station-kpi [data-testid="stMetricValue"],
-        .st-key-least-active-station-kpi [data-testid="stMetricValue"] * {
-            font-size: clamp(0.75rem, 1vw, 0.95rem) !important;
-            line-height: 1.2;
-            overflow-wrap: anywhere;
-            text-align: center;
+        .st-key-station-extremes [data-testid="stMetricValue"],
+        .st-key-station-extremes [data-testid="stMetricValue"] * {
+            font-size: 1.15rem !important;
+            line-height: 1.3;
             white-space: normal;
             word-break: break-word;
         }
-        .st-key-most-active-station-kpi [data-testid="stCaptionContainer"],
-        .st-key-least-active-station-kpi [data-testid="stCaptionContainer"] {
+        .st-key-station-extremes [data-testid="stCaptionContainer"] {
             text-align: center;
         }
         </style>
         """,
         unsafe_allow_html=True,
     )
+
     with st.container(key="overview-kpis"):
-        first_row = st.columns([1, 2, 2, 1])
-        first_row[1].metric(
-            "Total journeys",
-            f"{int(year_kpis['total_journeys']):,}",
-        )
-        first_row[2].metric("Duration monitored", "2017–2022")
-
-        second_row = st.columns(3)
-        second_row[0].metric("Average journey duration", average_duration_label)
-        second_row[1].metric("Median journey duration", median_duration_label)
-        with second_row[2].container(key="most-active-station-kpi"):
-            second_row[2].metric("Most active station", str(most_active_station))
-            if max_station_activity > 0:
-                second_row[2].caption(
-                    f"{int(most_active_station_departures):,} departures + "
-                    f"{int(most_active_station_arrivals):,} arrivals"
-                )
-
-        third_row = st.columns(3)
-        third_row[0].metric("Min journey duration", minimum_duration_label)
-        third_row[1].metric("Max journey duration", maximum_duration_label)
-        with third_row[2].container(key="least-active-station-kpi"):
-            third_row[2].metric(
-                "Least active station (with trips)",
-                str(least_active_station),
+        # Row 1: Volume & Duration Summary (4 equal columns)
+        r1 = st.columns(4)
+        with r1[0].container(border=True):
+            st.metric(
+                f"Total Journeys ({selected_year})",
+                f"{int(year_kpis['total_journeys']):,}",
             )
-            if max_station_activity > 0:
-                third_row[2].caption(
-                    f"{int(least_active_station_activity):,} arrivals + departures"
-                )
+        with r1[1].container(border=True):
+            st.metric("Average Duration", average_duration_label)
+        with r1[2].container(border=True):
+            st.metric("Median Duration", median_duration_label)
+        with r1[3].container(border=True):
+            st.metric(
+                "Min / Max Duration",
+                f"{minimum_duration_label.replace(' min', '')} – {maximum_duration_label}",
+            )
 
-    arc_layer = pdk.Layer(
-        "ArcLayer", arcs,
-        get_source_position=["start_longitude", "start_latitude"],
-        get_target_position=["end_longitude", "end_latitude"],
-        get_width="arc_width",
-        get_height="arc_height",
-        get_source_color=[255, 255, 255, 20],
-        get_target_color="arc_color",
-        pickable=True,
+        # Row 2: Station Extremes (2 wide columns)
+        with st.container(key="station-extremes"):
+            r2 = st.columns(2)
+            with r2[0].container(border=True):
+                st.metric("Most Active Station", str(most_active_station))
+                if max_station_activity > 0:
+                    st.caption(
+                        f"{int(most_active_station_departures):,} departures + "
+                        f"{int(most_active_station_arrivals):,} arrivals"
+                    )
+            with r2[1].container(border=True):
+                st.metric("Least Active Station (with trips)", str(least_active_station))
+                if max_station_activity > 0:
+                    st.caption(
+                        f"{int(least_active_station_activity):,} total trips "
+                        f"({int(least_active_station_departures):,} out / {int(least_active_station_arrivals):,} in)"
+                    )
+
+    st.divider()
+
+    # --- 6. Spatial ("Where") & Temporal ("When") Views ---
+    tab_spatial, tab_temporal = st.tabs(
+        [
+            f"Where People Ride ({selected_year} Map & Routes)",
+            f"When People Ride ({selected_year} vs. 2017–2022 Hourly Demand)",
+        ]
     )
 
-    station_layer = pdk.Layer(
-        "ScatterplotLayer", stations,
-        get_position=["longitude", "latitude"],
-        get_radius="station_radius", get_fill_color="station_color",
-        pickable=True,
-    )
-
-    same_station_layer = pdk.Layer(
-        "ScatterplotLayer", same_station_journeys,
-        get_position=["station_longitude", "station_latitude"],
-        get_radius="loop_radius",
-        get_line_color=[10, 50, 221, 220],
-        get_line_width="loop_width",
-        line_width_units="pixels",
-        line_width_max_pixels=8,
-        filled=False,
-        stroked=True,
-        pickable=True,
-    )
-
-    st.pydeck_chart(
-        pdk.Deck(
-            layers=[station_layer, arc_layer, same_station_layer],
-            initial_view_state=pdk.ViewState(
-                latitude=51.51, longitude=-0.12, zoom=11, pitch=35
-            ),
-            map_style="light",
-            tooltip={"text": "{tooltip_text}"},
-        ),
-        width="stretch",
-    )
-    if max_station_activity > 0:
-        show_key_finding(
-            f"**Key finding: {most_active_station}** is the busiest station in "
-            f"{selected_year}, with {int(most_active_station_departures):,} "
-            f"departures and {int(most_active_station_arrivals):,} arrivals."
-            f" **{least_active_station}** is the least station in "
-            f"{selected_year}, with {int(least_active_station_departures):,} "
-            f"departures and {int(least_active_station_arrivals):,} arrivals."
+    with tab_spatial:
+        arc_layer = pdk.Layer(
+            "ArcLayer",
+            arcs,
+            get_source_position=["start_longitude", "start_latitude"],
+            get_target_position=["end_longitude", "end_latitude"],
+            get_width="arc_width",
+            get_height="arc_height",
+            get_source_color=[255, 255, 255, 20],
+            get_target_color="arc_color",
+            pickable=True,
         )
 
-    st.subheader("Top routes")
+        station_layer = pdk.Layer(
+            "ScatterplotLayer",
+            stations,
+            get_position=["longitude", "latitude"],
+            get_radius="station_radius",
+            get_fill_color="station_color",
+            pickable=True,
+        )
 
-    visible_route_indexes = arcs.index.union(same_station_journeys.index)
+        same_station_layer = pdk.Layer(
+            "ScatterplotLayer",
+            same_station_journeys,
+            get_position=["station_longitude", "station_latitude"],
+            get_radius="loop_radius",
+            get_line_color=[10, 50, 221, 220],
+            get_line_width="loop_width",
+            line_width_units="pixels",
+            line_width_max_pixels=8,
+            filled=False,
+            stroked=True,
+            pickable=True,
+        )
 
-    route_table = routes.loc[visible_route_indexes, [
-        "start_station_name", "end_station_name", "journeys", "avg_duration_s"
-    ]].sort_values("journeys", ascending=False).copy()
 
-    route_table["avg_duration_min"] = route_table.pop("avg_duration_s") / 60
+        def rgb_to_hex(color_series, fallback="#64748B"):
+            if color_series is None or len(color_series) == 0:
+                return fallback
+            # Pick a bright/representative entry (e.g., max brightness/alpha or last row)
+            sample = color_series.iloc[-1]
+            if isinstance(sample, (list, tuple)) and len(sample) >= 3:
+                return f"#{int(sample[0]):02x}{int(sample[1]):02x}{int(sample[2]):02x}"
+            return fallback
 
-    route_table.insert(0, "Rank", range(1, len(route_table) + 1))
+        arc_hex = rgb_to_hex(arcs["arc_color"] if "arc_color" in arcs else None, "#EF4444")
+        station_hex = rgb_to_hex(stations["station_color"] if "station_color" in stations else None, "#F97316")
+        loop_hex = "#0A32DD"  # Exact match for [10, 50, 221, 220] in same_station_layer
 
-    st.dataframe(route_table, width="stretch", hide_index=True)
+        st.markdown(
+            f"""
+            <div style="display:flex; gap:20px; flex-wrap:wrap; font-size:0.85rem; margin-bottom:8px;">
+                <span><b style="color:{arc_hex};">━━</b> Point-to-point corridors (fades in from origin → destination)</span>
+                <span><b style="color:{loop_hex};">◯</b> Same-station leisure loops (round trips)</span>
+                <span><b style="color:{station_hex};">●</b> Station hub activity</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        
+
+        st.pydeck_chart(
+            pdk.Deck(
+                layers=[station_layer, arc_layer, same_station_layer],
+                initial_view_state=pdk.ViewState(
+                    latitude=51.51, longitude=-0.12, zoom=11, pitch=35
+                ),
+                map_style="light",
+                tooltip={"text": "{tooltip_text}"},
+            ),
+            width="stretch",
+        )
+
+        if max_station_activity > 0:
+            show_key_finding(
+                f"**Key finding: {most_active_station}** is the busiest station in "
+                f"{selected_year}, with {int(most_active_station_departures):,} "
+                f"departures and {int(most_active_station_arrivals):,} arrivals. "
+                f"**{least_active_station}** is the least active station in "
+                f"{selected_year}, with {int(least_active_station_departures):,} "
+                f"departures and {int(least_active_station_arrivals):,} arrivals."
+            )
+
+        st.subheader("Top routes")
+        visible_route_indexes = arcs.index.union(same_station_journeys.index)
+
+        route_table = (
+            routes.loc[
+                visible_route_indexes,
+                ["start_station_name", "end_station_name", "journeys", "avg_duration_s"],
+            ]
+            .sort_values("journeys", ascending=False)
+            .copy()
+        )
+
+        route_table["avg_duration_min"] = (
+            route_table.pop("avg_duration_s") / 60
+        ).round(1)
+        route_table.insert(0, "Rank", range(1, len(route_table) + 1))
+
+        st.dataframe(
+            route_table,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Rank": st.column_config.NumberColumn("Rank", format="%d"),
+                "start_station_name": "Start Station",
+                "end_station_name": "End Station",
+                "journeys": st.column_config.NumberColumn("Journeys", format="%d"),
+                "avg_duration_min": st.column_config.NumberColumn(
+                    "Avg Duration (min)", format="%.1f"
+                ),
+            },
+        )
+
+    with tab_temporal:
+        st.caption(
+            f"Average hourly rides in {selected_year} (solid) vs. the 2017–2022 "
+            "benchmark (dashed): weekday commuter peaks (08:00 & 17:00) vs. "
+            "weekend midday leisure curve (14:00–15:00)."
+        )
+
+        # 1. Pass selected_year into load_hourly_demand
+        hourly_df = load_hourly_demand(selected_year).copy()
+
+        if hourly_df.empty:
+            st.info(f"No hourly demand data available for {selected_year}.")
+        else:
+            # 2. Clean dtypes
+            hourly_df["london_hour"] = pd.to_numeric(
+                hourly_df["london_hour"], errors="coerce"
+            ).astype(int)
+            hourly_df["avg_hourly_rides"] = pd.to_numeric(
+                hourly_df["avg_hourly_rides"], errors="coerce"
+            )
+            hourly_df["day_type"] = hourly_df["day_type"].astype(str).str.strip()
+            hourly_df["period"] = hourly_df["period"].astype(str).str.strip()
+
+            # 3. Calculate peak hours for the selected year
+            yr_df = hourly_df.loc[hourly_df["period"] == str(selected_year)]
+            weekday_df = yr_df.loc[yr_df["day_type"] == "Weekday"]
+
+            weekday_am = (
+                weekday_df.loc[weekday_df["london_hour"] < 12]
+                .nlargest(1, "avg_hourly_rides")
+                .iloc[0]
+            )
+            weekday_pm = (
+                weekday_df.loc[weekday_df["london_hour"] >= 12]
+                .nlargest(1, "avg_hourly_rides")
+                .iloc[0]
+            )
+            weekend_peak = (
+                yr_df.loc[yr_df["day_type"] == "Weekend"]
+                .nlargest(1, "avg_hourly_rides")
+                .iloc[0]
+            )
+
+            # 4. Render metric cards for selected_year
+            h1, h2, h3 = st.columns(3)
+            with h1.container(border=True):
+                st.metric(
+                    f"Peak Weekday Morning ({selected_year})",
+                    f"{int(weekday_am['london_hour']):02d}:00",
+                    f"{int(weekday_am['avg_hourly_rides']):,} avg rides/hr",
+                )
+            with h2.container(border=True):
+                st.metric(
+                    f"Peak Weekday Evening ({selected_year})",
+                    f"{int(weekday_pm['london_hour']):02d}:00",
+                    f"{int(weekday_pm['avg_hourly_rides']):,} avg rides/hr",
+                )
+            with h3.container(border=True):
+                st.metric(
+                    f"Peak Weekend Hour ({selected_year})",
+                    f"{int(weekend_peak['london_hour']):02d}:00",
+                    f"{int(weekend_peak['avg_hourly_rides']):,} avg rides/hr",
+                )
+
+            # 5. Overlay selected_year (solid) vs. 2017–2022 Avg (dashed)
+            hourly_chart = (
+                alt.Chart(hourly_df)
+                .mark_line(point=True, strokeWidth=2.5)
+                .encode(
+                    x=alt.X("london_hour:O", title="Hour of Day (London Time)"),
+                    y=alt.Y("avg_hourly_rides:Q", title="Average Hourly Rides"),
+                    color=alt.Color(
+                        "day_type:N",
+                        title="Day Type",
+                        scale=alt.Scale(
+                            domain=["Weekday", "Weekend"],
+                            range=["#2563EB", "#10B981"],
+                        ),
+                    ),
+                    strokeDash=alt.StrokeDash(
+                        "period:N",
+                        title="Period",
+                        scale=alt.Scale(
+                            domain=[str(selected_year), "2017–2022 Avg"],
+                            range=[[1, 0], [6, 4]],
+                        ),
+                    ),
+                    opacity=alt.condition(
+                        alt.datum.period == str(selected_year),
+                        alt.value(1.0),
+                        alt.value(0.55),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("period:N", title="Period"),
+                        alt.Tooltip("day_type:N", title="Day Type"),
+                        alt.Tooltip("london_hour:O", title="Hour"),
+                        alt.Tooltip(
+                            "avg_hourly_rides:Q",
+                            title="Avg Hourly Rides",
+                            format=",",
+                        ),
+                    ],
+                )
+                .properties(height=360)
+            )
+            st.altair_chart(hourly_chart, width="stretch")
+
+            show_key_finding(
+                f"**Key finding:** Comparing **{selected_year}** (solid) against the "
+                "**2017–2022 average** (dashed) shows how weekday commuter spikes "
+                f"(peaking at **{int(weekday_am['london_hour']):02d}:00** and "
+                f"**{int(weekday_pm['london_hour']):02d}:00**) shift relative to "
+                f"weekend midday leisure demand (**{int(weekend_peak['london_hour']):02d}:00**)."
+            )
 
 
 def render_low_rides():
-    st.title("Low rides")
-    st.subheader("Low-demand station capacity")
-
+    st.header("Lowest-Demand Stations")
+    
     st.caption(
-        "Bottom 40 stations ranked by active-day ride demand from 2017–2022."
+        "Bottom 40 stations ranked by active-day ride demand from 2017–2022. Measures total ride volume—chronically quiet stations with too few daily trips to justify their dock capacity for downsizing or relocation."
     )
 
     try:
@@ -1489,15 +1863,15 @@ def render_low_rides():
     if low_rides_summary is not None and not low_rides_summary.empty:
         bottom_station_names = low_rides_summary["station_name"].tolist()
         low_rides_tabs = st.tabs([
-            "Capacity quadrant",
-            "Flow and stress",
-            "Hourly net flow",
-            "Raw data",
+            "Capacity Quadrant",
+            "Flow and Stress",
+            "Hourly Net Flow",
+            "Raw Data",
         ], on_change="rerun")
 
         if low_rides_tabs[0].open:
             with low_rides_tabs[0]:
-                st.subheader("Capacity quadrant")
+                st.subheader("Capacity Quadrant")
                 low_rides_periods = load_low_rides_period_profiles(
                     tuple(bottom_station_names)
                 )
@@ -1506,15 +1880,15 @@ def render_low_rides():
                         low_rides_periods["period"] == "All Days"
                     ].copy()
                     utilization = utilization[
-                        utilization["docks_count"].fillna(0) > 0
+                        utilization["dock_count"].fillna(0) > 0
                     ].copy()
 
                     if not utilization.empty:
                         utilization["dep_util_pct"] = (
-                            utilization["dep_max_hourly"] / utilization["docks_count"] * 100
+                            utilization["dep_max_hourly"] / utilization["dock_count"] * 100
                         )
                         utilization["arr_util_pct"] = (
-                            utilization["arr_max_hourly"] / utilization["docks_count"] * 100
+                            utilization["arr_max_hourly"] / utilization["dock_count"] * 100
                         )
 
                         fig = go.Figure(
@@ -1523,10 +1897,10 @@ def render_low_rides():
                                 y=utilization["arr_util_pct"],
                                 mode="markers",
                                 marker={
-                                    "size": utilization["docks_count"],
+                                    "size": utilization["dock_count"],
                                     "sizemode": "area",
                                     "sizeref": (
-                                        2 * utilization["docks_count"].max() / (40 ** 2)
+                                        2 * utilization["dock_count"].max() / (40 ** 2)
                                     ),
                                     "color": utilization["dep_util_pct"],
                                     "colorscale": "RdYlGn",
@@ -1608,7 +1982,7 @@ def render_low_rides():
 
         if low_rides_tabs[1].open:
             with low_rides_tabs[1]:
-                st.subheader("Flow and stress")
+                st.subheader("Flow and Stress")
                 low_rides_periods = load_low_rides_period_profiles(
                     tuple(bottom_station_names)
                 )
@@ -1636,12 +2010,12 @@ def render_low_rides():
                                 y=flow["arr_avg_daily"],
                                 mode="markers",
                                 marker={
-                                    "size": flow["docks_count"].fillna(10) * 1.5,
+                                    "size": flow["dock_count"].fillna(10) * 1.5,
                                     "color": "#5DADE2",
                                     "line": {"width": 1, "color": "black"},
                                 },
                                 text=flow["station_name"],
-                                customdata=flow[["docks_count"]], # add docks_count to customdata for hovertemplate
+                                customdata=flow[["dock_count"]], # add dock_count to customdata for hovertemplate
                                 hovertemplate="<b>%{text}</b><br>Departures: %{x:.1f}<br>Arrivals: %{y:.1f}<br>Dock Count: %{customdata[0]}<extra></extra>",
                             ),
                             row=1,
@@ -1664,12 +2038,12 @@ def render_low_rides():
                                 y=flow["arr_max_hourly"],
                                 mode="markers",
                                 marker={
-                                    "size": flow["docks_count"].fillna(10) * 1.5,
+                                    "size": flow["dock_count"].fillna(10) * 1.5,
                                     "color": "#E74C3C",
                                     "line": {"width": 1, "color": "black"},
                                 },
                                 text=flow["station_name"],
-                                customdata=flow[["docks_count"]].values,
+                                customdata=flow[["dock_count"]].values,
                                 hovertemplate="<b>%{text}</b><br>Departures: %{x}<br>Arrivals: %{y}<br>Dock Count: %{customdata[0]}<extra></extra>",
                             ),
                             row=1,
@@ -1715,7 +2089,7 @@ def render_low_rides():
 
         if low_rides_tabs[2].open:
             with low_rides_tabs[2]:
-                st.subheader("Hourly net flow")
+                st.subheader("Hourly Net Flow")
                 low_rides_hourly = load_low_rides_hourly_profiles(
                     tuple(bottom_station_names)
                 )
@@ -1789,7 +2163,7 @@ def render_low_rides():
 
         if low_rides_tabs[3].open:
             with low_rides_tabs[3]:
-                st.subheader("Raw data")
+                st.subheader("Raw Data")
                 st.dataframe(
                     low_rides_summary,
                     width="stretch",
@@ -1799,545 +2173,9 @@ def render_low_rides():
         st.info("No low-demand station data is available.")
 
 
-def render_rebalancing():
-    st.title("Rebalancing")
-    morning_tab, evening_tab = st.tabs([
-        "Morning rebalancing",
-        "Evening rebalancing",
-    ], on_change="rerun")
-
-    if morning_tab.open:
-        with morning_tab:
-            st.subheader("Morning bike rebalancing")
-
-            st.caption(
-                "2021–2022 trip data. Weekdays, 7~10 am London time.¹ "
-                "The ranking includes stations whose cleaned names match the station "
-                "lookup (dim_stations) and where more bikes left than arrived on average. "
-                "Stations are ranked by average net departures."
-            )
-
-            morning_ranking = load_morning_rebalancing()
-
-            if morning_ranking.empty:
-                st.info("No stations in the lookup had a positive average morning net outflow.")
-            else:
-                top_10 = morning_ranking.head(10).copy()
-                top_10["station_label"] = top_10["station"]
-
-                st.markdown("**Top 10 stations by average net departures**")
-                morning_chart = (
-                    alt.Chart(top_10)
-                    .mark_bar(color="#2563EB")
-                    .encode(
-                        x=alt.X(
-                            "avg_net_departures:Q",
-                            title="Average net departures (bikes per weekday morning)",
-                        ),
-                        y=alt.Y(
-                            "station_label:N",
-                            sort=top_10["station_label"].tolist(),
-                            title=None,
-                        ),
-                        tooltip=[
-                            alt.Tooltip("station:N", title="Station"),
-                            alt.Tooltip(
-                                "avg_net_departures:Q",
-                                title="Average net departures",
-                                format=".1f",
-                            ),
-                            alt.Tooltip(
-                                "pct_mornings_with_net_outflow:Q",
-                                title="Mornings with net outflow (%)",
-                                format=".1f",
-                            ),
-                        ],
-                    )
-                    .properties(height=330)
-                )
-                st.altair_chart(morning_chart, width="stretch")
-                top_station = top_10.iloc[0]
-                show_key_finding(
-                    f"**Key finding:** {top_station['station']} has the largest average "
-                    f"weekday-morning net outflow ({top_station['avg_net_departures']:.1f} "
-                    f"bikes), with net outflow on "
-                    f"{top_station['pct_mornings_with_net_outflow']:.1f}% of mornings."
-                )
-
-                st.markdown("**Top 20 station details**")
-                ranking_table = morning_ranking.drop(columns="station_key").round({
-                    "avg_net_departures": 1,
-                    "pct_mornings_with_net_outflow": 1,
-                    "net_outflow_pct_of_capacity": 1,
-                }).rename(columns={
-                    "station": "Station",
-                    "avg_net_departures": "Avg net departures",
-                    "pct_mornings_with_net_outflow": "Mornings with net outflow (%)",
-                    "dock_count": "Recorded docks",
-                    "net_outflow_pct_of_capacity": "Net outflow (% of dock capacity)",
-                })
-                st.dataframe(ranking_table, width="stretch", hide_index=True)
-                st.caption(
-                    "¹ We chose 7~10 am to capture weekday travel before and around "
-                    "the start of the workday."
-                )
-
-                st.subheader("Hourly flows by station")
-                station_names = morning_ranking.set_index("station_key")["station"].to_dict()
-                selected_station = st.selectbox(
-                    "Select a station from the morning ranking",
-                    options=list(station_names),
-                    format_func=station_names.__getitem__,
-                )
-                hourly_flows = load_morning_hourly_flows(selected_station)
-
-                if hourly_flows.empty:
-                    st.info("No weekday morning data is available for this station.")
-                else:
-                    hour_labels = {7: "7–8 am", 8: "8–9 am", 9: "9–10 am"}
-                    hourly_flows["hour_label"] = hourly_flows["london_hour"].map(hour_labels)
-
-                    chart_data = hourly_flows.rename(columns={
-                        "avg_departures": "Departures",
-                        "avg_arrivals": "Arrivals",
-                    }).melt(
-                        id_vars="hour_label",
-                        value_vars=["Departures", "Arrivals"],
-                        var_name="movement",
-                        value_name="avg_bikes",
-                    )
-
-                    hourly_chart = (
-                        alt.Chart(chart_data)
-                        .mark_bar()
-                        .encode(
-                            x=alt.X(
-                                "hour_label:N", title="London time",
-                                sort=list(hour_labels.values()),
-                            ),
-                            xOffset=alt.XOffset(
-                                "movement:N", sort=["Departures", "Arrivals"]
-                            ),
-                            y=alt.Y("avg_bikes:Q", title="Average bikes per weekday"),
-                            color=alt.Color(
-                                "movement:N",
-                                title=None,
-                                scale=alt.Scale(
-                                    domain=["Departures", "Arrivals"],
-                                    range=["#2563EB", "#059669"],
-                                ),
-                            ),
-                            tooltip=[
-                                alt.Tooltip("hour_label:N", title="London time"),
-                                alt.Tooltip("movement:N", title="Movement"),
-                                alt.Tooltip("avg_bikes:Q", title="Average bikes", format=".1f"),
-                            ],
-                        )
-                        .properties(height=300)
-                    )
-                    st.altair_chart(hourly_chart, width="stretch")
-                    busiest_hour = chart_data.sort_values("avg_bikes").iloc[-1]
-                    show_key_finding(
-                        f"**Key finding:** {busiest_hour['movement']} peak at "
-                        f"{busiest_hour['hour_label']} for "
-                        f"{busiest_hour['avg_bikes']:.1f} bikes per weekday."
-                    )
-
-            if not morning_ranking.empty:
-                st.subheader("Morning net outflow by year")
-                st.caption(
-                    f"{station_names[selected_station]} · "
-                    "Weekdays, 7 am to before 10 am London time. "
-                    "Included mornings with no recorded movements count as zero."
-                )
-
-                daily_flows = load_daily_morning_flows(selected_station)
-
-                if daily_flows.empty:
-                    st.info("No weekday mornings were available for this station.")
-                else:
-                    available_years = sorted(daily_flows["year"].astype(str).unique())
-
-                    selected_year = st.radio(
-                        "Year",
-                        options=["Both years", *available_years],
-                        horizontal=True,
-                        key="morning_outflow_year",
-                    )
-
-                    if selected_year != "Both years":
-                        daily_flows = daily_flows.loc[
-                            daily_flows["year"] == int(selected_year)
-                        ].copy()
-                    daily_flows["had_net_outflow"] = daily_flows["net_departures"] > 0
-
-                    yearly_summary = daily_flows.groupby("year", as_index=False).agg(
-                        mornings_included=("london_date", "size"),
-                        avg_net_departures=("net_departures", "mean"),
-                        share_with_net_outflow=("had_net_outflow", "mean"),
-                    )
-                    yearly_summary["pct_with_net_outflow"] = (
-                        yearly_summary.pop("share_with_net_outflow") * 100
-                    )
-
-                    st.dataframe(
-                        yearly_summary.round({
-                            "avg_net_departures": 1,
-                            "pct_with_net_outflow": 1,
-                        }).rename(columns={
-                            "year": "Year",
-                            "mornings_included": "Mornings included",
-                            "avg_net_departures": "Avg net departures",
-                            "pct_with_net_outflow": "Mornings with net outflow (%)",
-                        }),
-                        width="stretch",
-                        hide_index=True,
-                    )
-
-                    st.markdown("**Distribution of daily morning net outflow**")
-
-                    histogram_data = daily_flows.copy()
-                    mornings_per_year = histogram_data.groupby("year")[
-                        "net_departures"
-                    ].transform("size")
-                    histogram_data["morning_pct"] = 100 / mornings_per_year
-
-                    min_outflow = int(histogram_data["net_departures"].min())
-                    max_outflow = int(histogram_data["net_departures"].max())
-                    bin_extent = [min_outflow, max(max_outflow, min_outflow + 1)]
-
-                    bars = (
-                        alt.Chart()
-                        .mark_bar(color="#2563EB")
-                        .encode(
-                            x=alt.X(
-                                "net_departures:Q",
-                                bin=alt.Bin(maxbins=30, extent=bin_extent),
-                                title="Net departures per morning (bikes)",
-                            ),
-                            y=alt.Y(
-                                "sum(morning_pct):Q",
-                                title="Share of mornings",
-                                axis=alt.Axis(labelExpr="datum.label + '%'"),
-                            ),
-                            tooltip=[
-                                alt.Tooltip("year:N", title="Year"),
-                                alt.Tooltip(
-                                    "net_departures:Q",
-                                    bin=alt.Bin(maxbins=30, extent=bin_extent),
-                                    title="Net departures per morning (bikes)",
-                                ),
-                                alt.Tooltip("count():Q", title="Number of mornings", format="d"),
-                                alt.Tooltip(
-                                    "sum(morning_pct):Q",
-                                    title="Share of mornings (%)",
-                                    format=".1f",
-                                ),
-                            ],
-                        )
-                    )
-                    layers = [bars]
-
-                    dock_counts = morning_ranking.loc[
-                        morning_ranking["station_key"] == selected_station, "dock_count"
-                    ].dropna()
-
-                    if not dock_counts.empty and dock_counts.iloc[0] > 0:
-                        dock_count = float(dock_counts.iloc[0])
-                        histogram_data["recorded_docks"] = dock_count
-
-                        dock_line = (
-                            alt.Chart()
-                            .mark_rule(color="#475569", strokeDash=[5, 4])
-                            .encode(x="max(recorded_docks):Q")
-                        )
-                        layers.append(dock_line)
-
-                    histogram = (
-                        alt.layer(*layers, data=histogram_data)
-                        .properties(height=180)
-                        .facet(row=alt.Row("year:O", sort="ascending", title=None))
-                        .resolve_scale(x="shared", y="shared")
-                    )
-
-                    st.altair_chart(histogram, width="stretch")
-                    positive_share = 100 * (
-                        daily_flows["net_departures"] > 0
-                    ).mean()
-                    show_key_finding(
-                        f"**Key finding:** Across the selected mornings, average net "
-                        f"departures were {daily_flows['net_departures'].mean():.1f} "
-                        f"bikes; {positive_share:.1f}% of weekdays had net outflow."
-                    )
-
-                    if len(layers) > 1:
-                        st.caption(
-                            f"Dashed line shows recorded dock capacity ({dock_count:g} docks)."
-                        )
-
-    if evening_tab.open:
-        with evening_tab:
-            st.subheader("Evening bike rebalancing")
-
-            st.caption(
-                "2021–2022 trip data. Monday to Friday, 5 pm to before 8 pm London time.² "
-                "The ranking includes only stations "
-                "whose cleaned names match the station lookup (dim_stations) and where, "
-                "on average, more bikes arrived than left. Stations are ranked by average net arrivals. "
-            )
-
-            evening_ranking = load_evening_rebalancing()
-
-            if evening_ranking.empty:
-                st.info("No stations in the lookup had a positive average evening net inflow.")
-            else:
-                evening_top_10 = evening_ranking.head(10).copy()
-                evening_top_10["station_label"] = evening_top_10["station"]
-
-                evening_chart = (
-                    alt.Chart(evening_top_10)
-                    .mark_bar(color="#059669")
-                    .encode(
-                        x=alt.X(
-                            "avg_net_arrivals:Q",
-                            title="Average net arrivals (bikes per weekday evening)",
-                        ),
-                        y=alt.Y(
-                            "station_label:N",
-                            sort=evening_top_10["station_label"].tolist(),
-                            title=None,
-                        ),
-                        tooltip=[
-                            alt.Tooltip("station:N", title="Station"),
-                            alt.Tooltip(
-                                "avg_net_arrivals:Q",
-                                title="Average net arrivals",
-                                format=".1f",
-                            ),
-                            alt.Tooltip(
-                                "pct_evenings_with_net_inflow:Q",
-                                title="Evenings with net inflow (%)",
-                                format=".1f",
-                            ),
-                        ],
-                    )
-                    .properties(title="Top 10 stations by average net arrivals", height=330)
-                )
-                st.altair_chart(evening_chart, width="stretch")
-                top_evening_station = evening_top_10.iloc[0]
-                show_key_finding(
-                    f"**Key finding:** {top_evening_station['station']} has the largest "
-                    f"average weekday-evening net inflow "
-                    f"({top_evening_station['avg_net_arrivals']:.1f} bikes), with net "
-                    f"inflow on {top_evening_station['pct_evenings_with_net_inflow']:.1f}% "
-                    "of evenings."
-                )
-
-                st.markdown("**Top 20 station details**")
-                evening_table = evening_ranking.drop(columns="station_key").round({
-                    "avg_net_arrivals": 1,
-                    "pct_evenings_with_net_inflow": 1,
-                }).rename(columns={
-                    "station": "Station",
-                    "avg_net_arrivals": "Avg net arrivals",
-                    "pct_evenings_with_net_inflow": "Evenings with net inflow (%)",
-                    "dock_count": "Recorded docks",
-                    "weekday_evenings": "Weekday evenings analysed",
-                })
-                st.dataframe(evening_table, width="stretch", hide_index=True)
-                st.caption(
-                    "² We chose 5–8 pm to capture weekday travel before and around the end of the workday. "
-                )
-
-            if not evening_ranking.empty:
-                st.subheader("Evening flows by station")
-                st.caption("Monday to Friday, 5 pm to before 8 pm London time.")
-
-                evening_station_names = (
-                    evening_ranking.set_index("station_key")["station"].to_dict()
-                )
-                selected_evening_station = st.selectbox(
-                    "Select a station from the evening ranking",
-                    options=list(evening_station_names),
-                    format_func=evening_station_names.__getitem__,
-                    key="evening_station",
-                )
-                evening_hourly = load_evening_hourly_flows(selected_evening_station)
-
-                if evening_hourly.empty:
-                    st.info("No weekday evening data is available for this station.")
-                else:
-                    # Hourly arrivals and departures
-                    available_years = sorted(evening_hourly["year"].astype(int).unique())
-                    chart_year = st.radio(
-                        "Year for hourly chart",
-                        options=["All available years", *available_years],
-                        horizontal=True,
-                        key="evening_hourly_year",
-                    )
-                    chart_rows = evening_hourly
-                    if chart_year != "All available years":
-                        chart_rows = evening_hourly.loc[evening_hourly["year"] == chart_year]
-
-                    hour_labels = {17: "5–6 pm", 18: "6–7 pm", 19: "7–8 pm"}
-                    hourly_average = chart_rows.groupby("london_hour", as_index=False).agg(
-                        Arrivals=("arrivals", "mean"),
-                        Departures=("departures", "mean"),
-                    )
-                    hourly_average["hour_label"] = hourly_average["london_hour"].map(hour_labels)
-                    hourly_chart_data = hourly_average.melt(
-                        id_vars="hour_label",
-                        value_vars=["Arrivals", "Departures"],
-                        var_name="movement",
-                        value_name="avg_bikes",
-                    )
-
-                    evening_hourly_chart = (
-                        alt.Chart(hourly_chart_data)
-                        .mark_bar()
-                        .encode(
-                            x=alt.X("hour_label:N", sort=list(hour_labels.values()), title="London time"),
-                            xOffset=alt.XOffset("movement:N", sort=["Arrivals", "Departures"]),
-                            y=alt.Y("avg_bikes:Q", title="Average bikes per weekday"),
-                            color=alt.Color(
-                                "movement:N",
-                                title=None,
-                                scale=alt.Scale(
-                                    domain=["Arrivals", "Departures"],
-                                    range=["#059669", "#2563EB"],
-                                ),
-                            ),
-                            tooltip=[
-                                alt.Tooltip("hour_label:N", title="Hour"),
-                                alt.Tooltip("movement:N", title="Movement"),
-                                alt.Tooltip("avg_bikes:Q", title="Average bikes", format=".1f"),
-                            ],
-                        )
-                        .properties(height=300)
-                    )
-                    st.altair_chart(evening_hourly_chart, width="stretch")
-                    busiest_evening_hour = hourly_chart_data.sort_values(
-                        "avg_bikes"
-                    ).iloc[-1]
-                    show_key_finding(
-                        f"**Key finding:** {busiest_evening_hour['movement']} peak at "
-                        f"{busiest_evening_hour['hour_label']} for "
-                        f"{busiest_evening_hour['avg_bikes']:.1f} bikes per weekday."
-                    )
-
-                    # Yearly summary from daily evening totals
-                    daily_evening = evening_hourly.groupby(
-                        ["year", "london_date"], as_index=False
-                    ).agg(
-                        arrivals=("arrivals", "sum"),
-                        departures=("departures", "sum"),
-                    )
-                    daily_evening["net_inflow"] = daily_evening["arrivals"] - daily_evening["departures"]
-                    daily_evening["had_net_inflow"] = daily_evening["net_inflow"] > 0
-
-                    yearly_evening = daily_evening.groupby("year", as_index=False).agg(
-                        evenings_included=("london_date", "size"),
-                        avg_net_inflow=("net_inflow", "mean"),
-                        share_with_net_inflow=("had_net_inflow", "mean"),
-                    )
-                    yearly_evening["pct_with_net_inflow"] = (
-                        100 * yearly_evening.pop("share_with_net_inflow")
-                    )
-
-                    st.markdown("**Evening net inflow by year**")
-                    st.dataframe(
-                        yearly_evening.round({
-                            "avg_net_inflow": 1,
-                            "pct_with_net_inflow": 1,
-                        }).rename(columns={
-                            "year": "Year",
-                            "evenings_included": "Weekday evenings included",
-                            "avg_net_inflow": "Avg net arrivals",
-                            "pct_with_net_inflow": "Evenings with net inflow (%)",
-                        }),
-                        width="stretch",
-                        hide_index=True,
-                    )
-
-                    # Yearly histograms with shared bins and a dock-count reference
-                    st.markdown("**Distribution of daily evening net inflow**")
-
-                    evening_hist_data = daily_evening.copy()
-                    evenings_per_year = evening_hist_data.groupby("year")[
-                        "net_inflow"
-                    ].transform("size")
-                    evening_hist_data["evening_pct"] = 100 / evenings_per_year
-
-                    min_inflow = int(evening_hist_data["net_inflow"].min())
-                    max_inflow = int(evening_hist_data["net_inflow"].max())
-                    inflow_bins = alt.Bin(
-                        maxbins=30,
-                        extent=[min_inflow, max(max_inflow, min_inflow + 1)],
-                    )
-                    x_title = "Net arrivals per weekday evening (bikes)"
-
-                    evening_bars = (
-                        alt.Chart()
-                        .mark_bar(color="#059669")
-                        .encode(
-                            x=alt.X("net_inflow:Q", bin=inflow_bins, title=x_title),
-                            y=alt.Y(
-                                "sum(evening_pct):Q",
-                                title="Share of evenings",
-                                axis=alt.Axis(labelExpr="datum.label + '%'"),
-                            ),
-                            tooltip=[
-                                alt.Tooltip("year:N", title="Year"),
-                                alt.Tooltip(
-                                    "net_inflow:Q", bin=inflow_bins, title="Net arrivals range (bikes)"
-                                ),
-                                alt.Tooltip("count():Q", title="Number of evenings", format="d"),
-                                alt.Tooltip(
-                                    "sum(evening_pct):Q", title="Share of evenings (%)", format=".1f"
-                                ),
-                            ],
-                        )
-                    )
-                    evening_layers = [evening_bars]
-
-                    evening_dock_counts = evening_ranking.loc[
-                        evening_ranking["station_key"] == selected_evening_station,
-                        "dock_count",
-                    ].dropna()
-
-                    if not evening_dock_counts.empty and evening_dock_counts.iloc[0] > 0:
-                        evening_dock_count = float(evening_dock_counts.iloc[0])
-                        evening_hist_data["recorded_docks"] = evening_dock_count
-                        evening_dock_line = (
-                            alt.Chart()
-                            .mark_rule(color="#475569", strokeDash=[5, 4])
-                            .encode(x=alt.X("max(recorded_docks):Q", title=x_title))
-                        )
-                        evening_layers.append(evening_dock_line)
-
-                    evening_histogram = (
-                        alt.layer(*evening_layers, data=evening_hist_data)
-                        .properties(height=180)
-                        .facet(row=alt.Row("year:O", sort="ascending", title=None))
-                        .resolve_scale(x="shared", y="shared")
-                    )
-                    st.altair_chart(evening_histogram, width="stretch")
-                    net_inflow_share = 100 * (daily_evening["net_inflow"] > 0).mean()
-                    show_key_finding(
-                        f"**Key finding:** Across the selected station's weekday evenings, "
-                        f"average net arrivals were {daily_evening['net_inflow'].mean():.1f} "
-                        f"bikes; {net_inflow_share:.1f}% of evenings had net inflow."
-                    )
-
-                    if len(evening_layers) > 1:
-                        st.caption(
-                            f"Dashed line shows recorded dock capacity "
-                            f"({evening_dock_count:g} docks)."
-                        )
-
 def render_missing_bikes():
-    st.title("Missing bikes")
-    st.subheader("Missing bike investigation")
+    st.header("Missing Bikes")
+    st.subheader("Missing Bike Investigation")
 
     missing_tabs = st.tabs([
         "Overview",
@@ -2349,7 +2187,7 @@ def render_missing_bikes():
 
     if missing_tabs[0].open:
         with missing_tabs[0]:
-            st.subheader("Missing bike IDs")
+            st.subheader("Missing Bike IDs")
             missing_annual = load_missing_bike_annual()
             missing_end = load_missing_bike_end_stations()
 
@@ -2778,25 +2616,26 @@ def main():
         section = st.radio(
             "Dashboard section",
             options=[
-                "Overview",
-                "Low rides",
-                "Rebalancing",
-                "Missing bikes",
-                "Summary",
+                "Executive Summary",
+                "Network & Demand",
+                "Peak-Hour Rebalancing",
+                "Lowest-Demand Stations",
+                "Data Quality & Risk: Missing Bikes",
             ],
+            index=0,
             key="dashboard_section_list",
             label_visibility="collapsed",
         )
 
-    if section == "Summary":
+    if section == "Executive Summary":
         render_summary()
-    elif section == "Overview":
+    elif section == "Network & Demand":
         render_overview()
-    elif section == "Low rides":
-        render_low_rides()
-    elif section == "Rebalancing":
+    elif section == "Peak-Hour Rebalancing":
         render_rebalancing()
-    elif section == "Missing bikes":
+    elif section == "Lowest-Demand Stations":
+        render_low_rides()
+    elif section == "Data Quality & Risk: Missing Bikes":
         render_missing_bikes()
     else:
         render_summary()
