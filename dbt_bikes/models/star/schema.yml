@@ -5,18 +5,25 @@ models:
       - name: rental_id
         description: Unique rental identifier
         tests:
-          - unique
+          - dbt_expectations.expect_column_to_exist
           - not_null
       - name: start_station_name
         tests:
           - not_null
+          - dbt_expectations.expect_column_to_exist
       - name: end_station_name
         tests:
           - not_null
+          - dbt_expectations.expect_column_to_exist
+      - name: duration
+        tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
 
   - name: dim_stations
     columns:
       - name: id
         tests:
-          - unique
+          - dbt_expectations.expect_column_to_exist
           - not_null

@@ -5,8 +5,32 @@ sources:
     database: bigquery-public-data
     tables:
       - name: cycle_hire
-        description: 'Hire information'
+        description: Hire information
+        columns:
+          - name: rental_id
+            description: Unique rental identifier
+            tests:
+              - unique
+              - not_null
+          - name: start_date
+            description: Start of rental period 
+            tests:
+              - not_null
       
       - name: cycle_stations
-        description: 'Active station information'
-      
+        description: Active station information
+        columns:
+          - name: id
+            description: Unique station identifier
+            tests:
+              - unique
+              - not_null
+          - name: name
+            description: Station name
+            tests:
+              - not_null
+          - name: terminal_name
+            description: Unique terminal identifier
+            tests:
+              - unique
+              - not_null

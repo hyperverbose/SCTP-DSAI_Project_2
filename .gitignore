@@ -1,9 +1,6 @@
 logs/
 .vscode
 .env
-.env*
-
-.env
 dbt_bikes/profiles.yml
 dbt_bikes/target/
-logs/
+
