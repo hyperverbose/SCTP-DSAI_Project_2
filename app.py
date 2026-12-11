@@ -586,97 +586,64 @@ def load_low_rides_period_profiles(bottom_station_names):
 @st.cache_data(ttl=3600)
 def load_rebalancing_data(rush_window: str) -> pd.DataFrame:
     if rush_window == "Morning Rush (08:00–10:00)":
-        sql = rf"""
-        WITH clean_stations AS (
-            SELECT
-                NULLIF(
-                    REGEXP_REPLACE(REGEXP_REPLACE(TRIM(name), r'\s+', ' '), r'\s+,', ','),
-                    ''
-                ) AS clean_name,
-                ANY_VALUE(latitude) AS latitude,
-                ANY_VALUE(longitude) AS longitude
-            FROM `{PROJECT}.{DATASET}.dim_stations`
-            GROUP BY clean_name
-        )
-        SELECT
-            r.station_name AS station,
-            s.latitude,
-            s.longitude,
-            r.avg_morning_net_outflow AS avg_net_outflow,
-            r.pct_mornings_with_net_outflow AS pct_days_imbalanced,
-            CAST(NULL AS FLOAT64) AS pct_evenings_with_net_inflow,
-            r.dock_count,
-            r.net_outflow_pct_of_capacity
-        FROM `{PROJECT}.{DATASET}.weekday_morning_rebalancing` AS r
-        INNER JOIN clean_stations AS s
-            ON NULLIF(
-                REGEXP_REPLACE(REGEXP_REPLACE(TRIM(r.station_name), r'\s+', ' '), r'\s+,', ','),
-                ''
-            ) = s.clean_name
-        WHERE r.avg_morning_net_outflow IS NOT NULL
-        ORDER BY ABS(r.avg_morning_net_outflow) DESC, r.station_name
-        """
+        mart_table = "weekday_morning_rebalancing"
+        outflow_col = "avg_morning_net_outflow"
+        pct_days_col = "pct_mornings_with_net_outflow"
     else:
-        # Evening Rush: 5:00 PM – 7:00 PM (london_hour IN 17, 18)
-        sql = rf"""
-        WITH clean_stations AS (
-            SELECT
-                NULLIF(
-                    REGEXP_REPLACE(REGEXP_REPLACE(TRIM(name), r'\s+', ' '), r'\s+,', ','),
-                    ''
-                ) AS clean_name,
-                ANY_VALUE(latitude) AS latitude,
-                ANY_VALUE(longitude) AS longitude,
-                ANY_VALUE(docks_count) AS dock_count
-            FROM `{PROJECT}.{DATASET}.dim_stations`
-            GROUP BY clean_name
-        ),
-        weekday_dates AS (
-            SELECT DISTINCT london_date
-            FROM `{PROJECT}.{DATASET}.station_hourly_flows`
-            WHERE EXTRACT(DAYOFWEEK FROM london_date) BETWEEN 2 AND 6
-        ),
-        evening_agg AS (
-            SELECT
-                station_name,
-                SAFE_DIVIDE(
-                    SUM(COALESCE(departures, 0) - COALESCE(arrivals, 0)),
-                    (SELECT COUNT(*) FROM weekday_dates)
-                ) AS avg_evening_net_outflow,
-                SAFE_DIVIDE(
-                    COUNT(DISTINCT IF(departures > arrivals, london_date, NULL)),
-                    (SELECT COUNT(*) FROM weekday_dates)
-                ) * 100 AS pct_evenings_with_net_outflow,
-                SAFE_DIVIDE(
-                    COUNT(DISTINCT IF(arrivals > departures, london_date, NULL)),
-                    (SELECT COUNT(*) FROM weekday_dates)
-                ) * 100 AS pct_evenings_with_net_inflow
-            FROM `{PROJECT}.{DATASET}.station_hourly_flows`
-            WHERE london_hour IN (17, 18)
-              AND EXTRACT(DAYOFWEEK FROM london_date) BETWEEN 2 AND 6
-            GROUP BY station_name
-        )
+        mart_table = "weekday_evening_rebalancing"
+        outflow_col = "avg_evening_net_outflow"
+        pct_days_col = "pct_evenings_with_net_outflow"
+
+    sql = rf"""
+    WITH clean_stations AS (
         SELECT
-            e.station_name AS station,
-            s.latitude,
-            s.longitude,
-            e.avg_evening_net_outflow AS avg_net_outflow,
-            e.pct_evenings_with_net_outflow AS pct_days_imbalanced,
-            e.pct_evenings_with_net_inflow,
-            s.dock_count,
-            SAFE_DIVIDE(e.avg_evening_net_outflow, NULLIF(s.dock_count, 0)) * 100 AS net_outflow_pct_of_capacity
-        FROM evening_agg AS e
-        INNER JOIN clean_stations AS s
-            ON NULLIF(
-                REGEXP_REPLACE(REGEXP_REPLACE(TRIM(e.station_name), r'\s+', ' '), r'\s+,', ','),
+            NULLIF(
+                REGEXP_REPLACE(REGEXP_REPLACE(TRIM(name), r'\s+', ' '), r'\s+,', ','),
                 ''
-            ) = s.clean_name
-        WHERE ABS(e.avg_evening_net_outflow) > 0.5
-        ORDER BY ABS(e.avg_evening_net_outflow) DESC, e.station_name
-        """
+            ) AS clean_name,
+            ANY_VALUE(latitude) AS latitude,
+            ANY_VALUE(longitude) AS longitude,
+            ANY_VALUE(docks_count) AS dim_dock_count
+        FROM `{PROJECT}.{DATASET}.dim_stations`
+        GROUP BY clean_name
+    )
+    SELECT
+        r.station_name AS station,
+        s.latitude,
+        s.longitude,
+        r.{outflow_col} AS avg_net_outflow,
+        r.{pct_days_col} AS pct_days_imbalanced,
+        CAST(NULL AS FLOAT64) AS pct_evenings_with_net_inflow,
+        COALESCE(NULLIF(r.dock_count, 0), s.dim_dock_count) AS dock_count
+    FROM `{PROJECT}.{DATASET}.{mart_table}` AS r
+    INNER JOIN clean_stations AS s
+        ON NULLIF(
+            REGEXP_REPLACE(REGEXP_REPLACE(TRIM(r.station_name), r'\s+', ' '), r'\s+,', ','),
+            ''
+        ) = s.clean_name
+    WHERE r.{outflow_col} IS NOT NULL
+    ORDER BY ABS(r.{outflow_col}) DESC, r.station_name
+    """
     df = get_client().query(sql).to_dataframe()
+
+    # Standardize sign convention: Arrivals - Departures (negative = deficit, positive = surplus)
+    df["avg_net_flow"] = (-df["avg_net_outflow"]).round(0).astype(int)
     df["docks_count"] = df["dock_count"]
-    df["avg_net_flow"] = -df["avg_net_outflow"]  # Arrivals - Departures
+
+    # Compute % capacity in Python so sign always matches avg_net_flow (no SQL error or nulls)
+    valid_docks = df["dock_count"].where(df["dock_count"] > 0)
+    df["net_outflow_pct_of_capacity"] = ((df["avg_net_flow"] / valid_docks) * 100).round(0)
+
+    # Pre-formatted UI labels & status for Top Row + Middle Row (no numpy required)
+    df["status"] = df["avg_net_flow"].apply(
+        lambda x: "Surplus (Overflowing)" if x > 0 else "Deficit (Emptying)"
+    )
+    df["dock_count_label"] = df["dock_count"].apply(
+        lambda x: f"{int(x)}" if pd.notna(x) and x > 0 else "N/A"
+    )
+    df["pct_cap_label"] = df["net_outflow_pct_of_capacity"].apply(
+        lambda x: f"{int(x):+d}%" if pd.notna(x) else "N/A"
+    )
     return df
 
 
@@ -747,9 +714,6 @@ def load_24h_weekday_profile(station_names: list[str]) -> pd.DataFrame:
     return get_client().query(sql, job_config=job_config).to_dataframe()
 
 
-# ==============================================================================
-# PAGE 3 RENDER FUNCTION
-# ==============================================================================
 def render_rebalancing():
     st.header("Peak-Hour Rebalancing & Dock Bottlenecks")
 
@@ -775,6 +739,7 @@ def render_rebalancing():
         # Convert avg_net_outflow (Departures - Arrivals) to avg_net_flow (Arrivals - Departures)
         rebal_df["avg_net_flow"] = -rebal_df["avg_net_outflow"]
 
+
         # ======================================================================
         # TOP ROW: Left = Top 10 Horizontal Bar Chart | Right = Station Map
         # ======================================================================
@@ -796,8 +761,8 @@ def render_rebalancing():
                 ).drop_duplicates("station")
 
             bar_df["status"] = bar_df["avg_net_flow"].apply(
-                lambda x: "Surplus (Overflowing)" if x > 0 else "Deficit (Emptying)"
-            )
+            lambda x: "Surplus (Overflowing)" if x > 0 else "Deficit (Emptying)"
+        )
 
             bar_chart = (
                 alt.Chart(bar_df)
@@ -806,6 +771,7 @@ def render_rebalancing():
                     x=alt.X(
                         "avg_net_flow:Q",
                         title="Avg Net Flow (Arrivals − Departures)",
+                        axis=alt.Axis(format="d"),
                     ),
                     y=alt.Y("station:N", sort="x", title=None),
                     color=alt.Color(
@@ -818,17 +784,21 @@ def render_rebalancing():
                     ),
                     tooltip=[
                         alt.Tooltip("station:N", title="Station"),
-                        alt.Tooltip("avg_net_flow:Q", title="Avg Net Flow", format="+.1f"),
-                        alt.Tooltip("dock_count:Q", title="Dock Count"),
+                        alt.Tooltip(
+                            "avg_net_flow:Q",
+                            title="Avg Net Flow / Window",
+                            format="+.0f",
+                        ),
+                        alt.Tooltip("dock_count:Q", title="Dock Count", format="d"),
                         alt.Tooltip(
                             "net_outflow_pct_of_capacity:Q",
                             title="Outflow % Capacity",
-                            format="+.1f",
+                            format="+.0f",
                         ),
                         alt.Tooltip(
                             "pct_days_imbalanced:Q",
                             title="% Weekdays w/ Net Outflow",
-                            format=".1f",
+                            format=".0f",
                         ),
                     ],
                 )
@@ -848,9 +818,9 @@ def render_rebalancing():
             map_df["tooltip_text"] = map_df.apply(
                 lambda r: (
                     f"{r['station']}\n"
-                    f"Avg Net Flow: {r['avg_net_flow']:+.1f} bikes\n"
+                    f"Avg Net Flow / Window: {r['avg_net_flow']:+.0f} bikes\n"
                     + (
-                        f"Dock Capacity: {int(r['dock_count'])} docks ({r['net_outflow_pct_of_capacity']:+.1f}% outflow)"
+                        f"Dock Capacity: {int(r['dock_count'])} docks ({r['net_outflow_pct_of_capacity']:+.0f}% outflow)"
                         if pd.notna(r["dock_count"])
                         and pd.notna(r["net_outflow_pct_of_capacity"])
                         else "Dock Capacity: N/A"
@@ -895,38 +865,44 @@ def render_rebalancing():
         top_surplus = rebal_df.nlargest(1, "avg_net_flow").iloc[0]
         show_key_finding(
             f"**Key finding:** During {rush_window.lower()}, **{top_deficit['station']}** suffers the steepest dock deficit "
-            f"(**{top_deficit['avg_net_flow']:+.1f} bikes/window**), while **{top_surplus['station']}** absorbs the "
-            f"largest surplus (**{top_surplus['avg_net_flow']:+.1f} bikes/window**)."
+            f"(**{top_deficit['avg_net_flow']:+.0f} bikes/window**), while **{top_surplus['station']}** absorbs the "
+            f"largest surplus (**{top_surplus['avg_net_flow']:+.0f} bikes/window**)."
         )
 
         st.divider()
-
         # ======================================================================
         # MIDDLE ROW (Full Width): 24-Hour Weekday Net Flow Profile
         # ======================================================================
         st.subheader("24-Hour Weekday Net Flow Profile (AM-to-PM Directional Flip)")
-
-        default_stations = (
-            pd.concat(
-                [
-                    rebal_df.nsmallest(2, "avg_net_flow"),
-                    rebal_df.nlargest(2, "avg_net_flow"),
-                ]
-            )
-            .drop_duplicates("station")["station"]
-            .tolist()
+        st.caption(
+            "Drill down into how the top bottleneck hubs above behave hour-by-hour across a full weekday."
         )
+
+        # Sync defaults with flow_focus and match Top Row Red (Deficit) / Blue (Surplus) colors
+        if flow_focus == "Emptying Only (Deficit)":
+            default_stations = rebal_df.nsmallest(2, "avg_net_flow")["station"].tolist()
+            line_palette = ["#EF4444", "#F97316", "#D97706", "#7C3AED", "#059669"]
+        elif flow_focus == "Overflowing Only (Surplus)":
+            default_stations = rebal_df.nlargest(2, "avg_net_flow")["station"].tolist()
+            line_palette = ["#0EA5E9", "#0284C7", "#059669", "#7C3AED", "#D97706"]
+        else:
+            top_outflow = rebal_df.nsmallest(1, "avg_net_flow")["station"].tolist()
+            top_inflow = rebal_df.nlargest(1, "avg_net_flow")["station"].tolist()
+            default_stations = list(dict.fromkeys(top_outflow + top_inflow))
+            line_palette = ["#EF4444", "#0EA5E9", "#D97706", "#059669", "#7C3AED"]
 
         selected_stations = st.multiselect(
             "Compare Weekday Hourly Net Flow Across Stations",
-            options=rebal_df["station"].tolist(),
+            options=rebal_df["station"].dropna().unique().tolist(),
             default=default_stations,
-            max_selections=6,
             key=f"{key_prefix}_stations_multiselect",
         )
 
         if selected_stations:
-            hourly_profile_df = load_24h_weekday_profile(selected_stations)
+            hourly_profile_df = load_24h_weekday_profile(selected_stations).copy()
+            for col in ["avg_departures", "avg_arrivals", "avg_net_flow"]:
+                if col in hourly_profile_df.columns:
+                    hourly_profile_df[col] = hourly_profile_df[col].round(0).astype(int)
 
             zero_line = (
                 alt.Chart(pd.DataFrame({"y": [0]}))
@@ -942,22 +918,22 @@ def render_rebalancing():
                     y=alt.Y(
                         "avg_net_flow:Q",
                         title="Avg Net Flow / Hr (Arrivals − Departures)",
+                        axis=alt.Axis(format="d"),
                     ),
                     color=alt.Color(
-                        "station:N", legend=alt.Legend(orient="top", title=None)
+                        "station:N",
+                        sort=selected_stations,
+                        scale=alt.Scale(
+                            range=["#E11D48", "#0284C7", "#D97706", "#059669", "#7C3AED"]
+                        ),
+                        legend=alt.Legend(orient="top", title=None),
                     ),
                     tooltip=[
                         alt.Tooltip("station:N", title="Station"),
                         alt.Tooltip("london_hour:O", title="Hour"),
-                        alt.Tooltip(
-                            "avg_departures:Q", title="Avg Departures", format=".1f"
-                        ),
-                        alt.Tooltip(
-                            "avg_arrivals:Q", title="Avg Arrivals", format=".1f"
-                        ),
-                        alt.Tooltip(
-                            "avg_net_flow:Q", title="Avg Net Flow", format="+.1f"
-                        ),
+                        alt.Tooltip("avg_departures:Q", title="Avg Departures", format="d"),
+                        alt.Tooltip("avg_arrivals:Q", title="Avg Arrivals", format="d"),
+                        alt.Tooltip("avg_net_flow:Q", title="Avg Net Flow", format="+d"),
                     ],
                 )
                 .properties(height=340)
@@ -979,7 +955,6 @@ def render_rebalancing():
             )
 
         st.divider()
-
         # ======================================================================
         # BOTTOM ROW (Full Width): Top 20 Stations Dispatch Table + CSV Export
         # ======================================================================
@@ -1035,8 +1010,10 @@ def render_rebalancing():
     with tab_pm:
         _render_rush_tab("Evening Rush (17:00–19:00)", key_prefix="pm_17_19")
 
-# 7. DATA QUALITY: MISSING BIKE IDS & UNRETURNED HIRES
 
+# ==============================================================================
+# 7. DATA QUALITY: MISSING BIKE IDS & UNRETURNED HIRES
+# ==============================================================================
 
 @st.cache_data(ttl=3600)
 def load_summary_annual():
@@ -2278,7 +2255,7 @@ def render_missing_bikes():
 
     if missing_tabs[1].open:
         with missing_tabs[1]:
-            st.subheader("Unreturned by year")
+            st.subheader("Unreturned by Year")
             unreturned_annual = load_unreturned_annual()
             if unreturned_annual.empty:
                 st.info("No 2017–2022 hire data is available.")
@@ -2339,7 +2316,7 @@ def render_missing_bikes():
 
     if missing_tabs[2].open:
         with missing_tabs[2]:
-            st.subheader("2017 monthly pattern")
+            st.subheader("2017 Monthly Pattern")
             unreturned_monthly = load_unreturned_monthly()
             if unreturned_monthly.empty:
                 st.info("No 2017 monthly data is available.")
@@ -2552,7 +2529,7 @@ def render_missing_bikes():
 
     if missing_tabs[4].open:
         with missing_tabs[4]:
-            st.subheader("Top bike stations")
+            st.subheader("Top Bike Stations")
             station_breakdown = load_top_unreturned_stations()
             if station_breakdown.empty:
                 st.info("No known bike IDs with Unreturned hires were found.")
