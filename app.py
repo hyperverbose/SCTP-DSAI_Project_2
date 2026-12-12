@@ -1886,11 +1886,15 @@ def render_low_rides():
                                     "line": {"width": 1, "color": "black"},
                                 },
                                 text=utilization["station_name"],
+                                customdata=utilization[[
+                                    "dock_count", "dep_max_hourly", "arr_max_hourly",
+                                    "dep_util_pct", "arr_util_pct",
+                                ]].values,
                                 hovertemplate=(
                                     "<b>%{text}</b><br>"
-                                    "Departure utilization: %{x:.1f}%<br>"
-                                    "Arrival utilization: %{y:.1f}%<br>"
-                                    "Docks: %{marker.size}<extra></extra>" #add dock count to hover template
+                                    "Departure Utilization: %{customdata[3]:.1f}% (max hourly %{customdata[1]})<br>"
+                                    "Arrival Utilization: %{customdata[4]:.1f}% (max hourly %{customdata[2]})<br>"
+                                    "Dock Count: %{customdata[0]}<extra></extra>" #add dock count to hover template
                                 ),
                             )
                         )
@@ -1944,12 +1948,15 @@ def render_low_rides():
                                 ["dep_util_pct", "arr_util_pct"]
                             ].max(axis=1)
                         ).sort_values("peak_util_pct").iloc[-1]
+                        lowest_dep_station = utilization.sort_values("dep_util_pct").iloc[0]
                         show_key_finding(
                             f"**Key finding:** {len(low_utilization)} of "
                             f"{len(utilization)} stations stay below 50% of dock "
                             "capacity at peak for both arrivals and departures. "
                             f"{peak_load['station_name']} has the highest peak "
                             f"utilization ({peak_load['peak_util_pct']:.1f}%)."
+                            f"Meanwhile, {lowest_dep_station['station_name']} has the "
+                            f"lowest peak departure utilization at {lowest_dep_station['dep_util_pct']:.1f}%. "
                             f" **Reviewing the capacity and flow data** for these stations can help identify **opportunities for optimization.**"
                         )
                     else:
