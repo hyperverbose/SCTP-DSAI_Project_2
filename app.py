@@ -281,6 +281,81 @@ def render_hourly_demand(selected_year: int = 2022):
         "proving overnight van rebalancing alone cannot prevent peak-hour dock depletion."
     )
 
+# 4c. Monthly Station Duration Chart Renderer (render_monthly_station_duration)
+@st.cache_data(ttl=3600)
+def load_monthly_station_duration() -> pd.DataFrame:
+    sql = """
+    SELECT
+        FORMAT_DATE('%Y-%m', DATE(start_date)) AS month,
+        start_station_id,
+        start_station_name,
+        COUNT(*) AS ride_count,
+        ROUND(SUM(duration) / 60, 2) AS total_duration_minutes
+    FROM `bigquery-public-data.london_bicycles.cycle_hire`
+    WHERE start_date IS NOT NULL
+      AND bike_id IS NOT NULL
+      AND start_station_id IS NOT NULL
+      AND end_station_id IS NOT NULL
+      AND LOWER(TRIM(end_station_name)) != 'unreturned'
+      AND duration IS NOT NULL
+      AND duration >= 0
+      AND DATE(start_date) >= DATE '2017-01-01'
+      AND DATE(start_date) < DATE '2023-01-01'
+    GROUP BY month, start_station_id, start_station_name
+    ORDER BY month, total_duration_minutes DESC
+    """
+    return get_client().query(sql).to_dataframe()
+
+
+@st.cache_data(ttl=3600)
+def load_monthly_station_rentals() -> pd.DataFrame:
+    sql = """
+    SELECT
+        FORMAT_DATE('%Y-%m', DATE(start_date)) AS month,
+        start_station_id,
+        start_station_name,
+        COUNT(*) AS rental_count
+    FROM `bigquery-public-data.london_bicycles.cycle_hire`
+    WHERE start_date IS NOT NULL
+      AND bike_id IS NOT NULL
+      AND start_station_id IS NOT NULL
+      AND end_station_id IS NOT NULL
+      AND LOWER(TRIM(end_station_name)) != 'unreturned'
+      AND DATE(start_date) >= DATE '2017-01-01'
+      AND DATE(start_date) < DATE '2023-01-01'
+    GROUP BY month, start_station_id, start_station_name
+    ORDER BY month, start_station_name
+    """
+    return get_client().query(sql).to_dataframe()
+
+
+def _label_monthly_stations(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["station"] = (
+        df["start_station_name"].fillna("Unknown")
+        + " ("
+        + df["start_station_id"].astype("Int64").astype(str)
+        + ")"
+    )
+    return df
+
+
+def _top_monthly_stations(
+    df: pd.DataFrame,
+    count_column: str,
+    top_n: int = 20,
+) -> pd.DataFrame:
+    df = _label_monthly_stations(df)
+    top_stations = (
+        df.groupby("station")[count_column]
+        .sum()
+        .nlargest(top_n)
+        .index
+        .tolist()
+    )
+    return df[df["station"].isin(top_stations)]
+
+
 # ==============================================================================
 # 5. LOW-UTILIZATION STATIONS (BOTTOM 40 ANALYSIS)
 # ==============================================================================
@@ -1585,10 +1660,11 @@ def render_overview():
     st.divider()
 
     # --- 6. Spatial ("Where") & Temporal ("When") Views ---
-    tab_spatial, tab_temporal = st.tabs(
+    tab_spatial, tab_temporal, tab_monthly_utilization = st.tabs(
         [
             f"Where People Ride ({selected_year} Map & Routes)",
             f"When People Ride ({selected_year} vs. 2017–2022 Hourly Demand)",
+            "Monthly Utilization",
         ]
     )
 
@@ -1821,6 +1897,287 @@ def render_overview():
                 f"(peaking at **{int(weekday_am['london_hour']):02d}:00** and "
                 f"**{int(weekday_pm['london_hour']):02d}:00**) shift relative to "
                 f"weekend midday leisure demand (**{int(weekend_peak['london_hour']):02d}:00**)."
+            )
+
+    with tab_monthly_utilization:
+        rentals = load_monthly_station_rentals()
+        if rentals.empty:
+            st.info("No monthly rental data is available.")
+        else:
+            all_station_data = _label_monthly_stations(rentals)
+            station_totals = (
+                all_station_data.groupby(
+                    ["start_station_id", "start_station_name", "station"],
+                    as_index=False,
+                )["rental_count"]
+                .sum()
+                .sort_values(
+                    ["rental_count", "station"],
+                    ascending=[False, True],
+                )
+            )
+
+            monthly_totals = (
+                rentals.groupby("month", as_index=False)["rental_count"]
+                .sum()
+                .sort_values("rental_count", ascending=False)
+            )
+            busiest_month = monthly_totals.iloc[0]
+
+            def average_daily_by_calendar_month(station_names):
+                group_monthly_totals = (
+                    all_station_data.loc[
+                        all_station_data["station"].isin(station_names)
+                    ]
+                    .groupby("month", as_index=False)["rental_count"]
+                    .sum()
+                )
+                month_starts = pd.to_datetime(
+                    group_monthly_totals["month"] + "-01"
+                )
+                group_monthly_totals["calendar_month"] = month_starts.dt.month
+                group_monthly_totals["month_name"] = month_starts.dt.strftime("%b")
+                group_monthly_totals["daily_rentals"] = (
+                    group_monthly_totals["rental_count"]
+                    / month_starts.dt.days_in_month
+                )
+                return (
+                    group_monthly_totals.groupby(
+                        ["calendar_month", "month_name"],
+                        as_index=False,
+                    )["daily_rentals"]
+                    .mean()
+                    .sort_values("calendar_month")
+                )
+
+            all_station_names = station_totals["station"].tolist()
+            average_daily_all_stations = average_daily_by_calendar_month(
+                all_station_names
+            )
+            st.subheader(
+                "Average daily rentals by calendar month for all stations"
+            )
+            st.caption(
+                "System-wide daily rental average for each month-of-year, averaged across 2017–2022."
+            )
+            all_stations_bar_chart = (
+                alt.Chart(average_daily_all_stations)
+                .mark_bar(color="#4472C4")
+                .encode(
+                    x=alt.X(
+                        "month_name:N",
+                        title="Calendar month",
+                        sort=average_daily_all_stations["month_name"].tolist(),
+                    ),
+                    y=alt.Y(
+                        "daily_rentals:Q",
+                        title="Average rentals per day",
+                    ),
+                    tooltip=[
+                        alt.Tooltip("month_name:N", title="Calendar month"),
+                        alt.Tooltip(
+                            "daily_rentals:Q",
+                            title="Average rentals per day",
+                            format=",.0f",
+                        ),
+                    ],
+                )
+                .properties(height=320)
+            )
+            st.altair_chart(all_stations_bar_chart, width="stretch")
+
+            def average_daily_by_rank_group(group_size):
+                group_data = []
+                group_order = []
+                for group_start in range(0, len(all_station_names), group_size):
+                    group_station_names = all_station_names[
+                        group_start:group_start + group_size
+                    ]
+                    group_end = group_start + len(group_station_names)
+                    group_label = f"Stations {group_start + 1}–{group_end}"
+                    group_average = average_daily_by_calendar_month(
+                        group_station_names
+                    )
+                    group_average["station_group"] = group_label
+                    group_data.append(group_average)
+                    group_order.append(group_label)
+                return pd.concat(group_data, ignore_index=True), group_order
+
+            line_chart_data, station_group_order = average_daily_by_rank_group(100)
+            month_order = (
+                line_chart_data[
+                    ["calendar_month", "month_name"]
+                ]
+                .drop_duplicates()
+                .sort_values("calendar_month")["month_name"]
+                .tolist()
+            )
+            st.subheader("Average daily rentals by 100-station rank group")
+            st.caption(
+                "Each line sums rentals for 100 consecutive stations ranked by total rentals, "
+                "adjusts for month length, and averages across 2017–2022."
+            )
+            line_chart = (
+                alt.Chart(line_chart_data)
+                .mark_line(point=True, strokeWidth=2.5)
+                .encode(
+                    x=alt.X(
+                        "month_name:N",
+                        title="Calendar month",
+                        sort=month_order,
+                    ),
+                    y=alt.Y(
+                        "daily_rentals:Q",
+                        title="Average rentals per day",
+                    ),
+                    color=alt.Color(
+                        "station_group:N",
+                        title="Station rank group",
+                        legend=alt.Legend(
+                            orient="right",
+                            labelLimit=0,
+                            symbolLimit=len(station_group_order),
+                        ),
+                        scale=alt.Scale(domain=station_group_order),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("station_group:N", title="Station group"),
+                        alt.Tooltip("month_name:N", title="Calendar month"),
+                        alt.Tooltip(
+                            "daily_rentals:Q",
+                            title="Average rentals per day",
+                            format=",.0f",
+                        ),
+                    ],
+                )
+                .properties(height=max(420, len(station_group_order) * 28))
+            )
+            st.altair_chart(line_chart, width="stretch")
+            peak_calendar_month = average_daily_all_stations.loc[
+                average_daily_all_stations["daily_rentals"].idxmax()
+            ]
+            show_key_finding(
+                f"**Key finding:** {busiest_month['month']} had the highest "
+                f"monthly rental total across stations "
+                f"({int(busiest_month['rental_count']):,} rentals). "
+                f"{pd.Timestamp(year=2000, month=int(peak_calendar_month['calendar_month']), day=1).strftime('%B')} "
+                f"is the peak season, averaged "
+                f"{peak_calendar_month['daily_rentals']:,.0f} rentals per day."
+            )
+
+            st.subheader("Top stations by monthly rental count")
+            st.caption(
+                "Monthly station rental counts, 2017–2022; showing the 10 busiest stations."
+            )
+            plot_data = _top_monthly_stations(
+                rentals,
+                "rental_count",
+                top_n=10,
+            )
+            station_order = station_totals.head(10)["station"].tolist()
+            heatmap = (
+                alt.Chart(plot_data)
+                .mark_rect()
+                .encode(
+                    x=alt.X("month:N", title="Month", sort="ascending"),
+                    y=alt.Y("station:N", title="Start station", sort=station_order),
+                    color=alt.Color(
+                        "rental_count:Q",
+                        title="Number of rentals",
+                        scale=alt.Scale(scheme="yelloworangered"),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("station:N", title="Start station"),
+                        alt.Tooltip("month:N", title="Month"),
+                        alt.Tooltip("rental_count:Q", title="Rentals", format=","),
+                    ],
+                )
+                .properties(height=500)
+            )
+            st.altair_chart(heatmap, width="stretch")
+
+            ranked_stations = station_totals.head(10).rename(columns={
+                "rental_count": "Total rentals",
+                "start_station_id": "Station ID",
+                "start_station_name": "Start station",
+            })
+            ranked_stations.insert(0, "Rank", range(1, len(ranked_stations) + 1))
+            st.dataframe(
+                ranked_stations[
+                    ["Rank", "Start station", "Station ID", "Total rentals"]
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+        st.divider()
+        st.subheader("Top stations by monthly rental duration")
+        st.caption("Monthly station ride duration, 2017–2022; showing the 10 busiest stations.")
+        duration = load_monthly_station_duration()
+        if duration.empty:
+            st.info("No monthly duration data is available.")
+        else:
+            value_column = "total_duration_minutes"
+            plot_data = _top_monthly_stations(
+                duration,
+                "ride_count",
+                top_n=10,
+            )
+            station_totals = (
+                plot_data.groupby(
+                    ["start_station_id", "start_station_name", "station"],
+                    as_index=False,
+                )[value_column]
+                .sum()
+                .sort_values(
+                    [value_column, "station"],
+                    ascending=[False, True],
+                )
+            )
+            station_order = station_totals.head(10)["station"].tolist()
+            heatmap = (
+                alt.Chart(plot_data)
+                .mark_rect()
+                .encode(
+                    x=alt.X("month:N", title="Month", sort="ascending"),
+                    y=alt.Y("station:N", title="Start station", sort=station_order),
+                    color=alt.Color(
+                        f"{value_column}:Q",
+                        title="Total duration (minutes)",
+                        scale=alt.Scale(scheme="viridis"),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("station:N", title="Start station"),
+                        alt.Tooltip("month:N", title="Month"),
+                        alt.Tooltip(
+                            f"{value_column}:Q",
+                            title="Total duration (minutes)",
+                            format=".2f",
+                        ),
+                        alt.Tooltip("ride_count:Q", title="Rentals", format=","),
+                    ],
+                )
+                .properties(height=500)
+            )
+            st.altair_chart(heatmap, width="stretch")
+
+            ranked_stations = station_totals.head(10).rename(columns={
+                "start_station_id": "Station ID",
+                "start_station_name": "Start station",
+                value_column: "Total duration (minutes)",
+            })
+            ranked_stations.insert(0, "Rank", range(1, len(ranked_stations) + 1))
+            st.dataframe(
+                ranked_stations[
+                    [
+                        "Rank",
+                        "Start station",
+                        "Station ID",
+                        "Total duration (minutes)",
+                    ]
+                ],
+                hide_index=True,
+                width="stretch",
             )
 
 
