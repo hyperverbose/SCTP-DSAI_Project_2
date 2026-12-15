@@ -1924,13 +1924,16 @@ def render_overview():
             )
             busiest_month = monthly_totals.iloc[0]
 
-            def average_daily_by_calendar_month(station_names):
-                group_monthly_totals = (
-                    all_station_data.loc[
-                        all_station_data["station"].isin(station_names)
+            def average_daily_by_calendar_month(station_names, year=None):
+                station_data = all_station_data.loc[
+                    all_station_data["station"].isin(station_names)
+                ]
+                if year is not None:
+                    station_data = station_data.loc[
+                        station_data["month"].str.startswith(f"{year}-")
                     ]
-                    .groupby("month", as_index=False)["rental_count"]
-                    .sum()
+                group_monthly_totals = (
+                    station_data.groupby("month", as_index=False)["rental_count"].sum()
                 )
                 month_starts = pd.to_datetime(
                     group_monthly_totals["month"] + "-01"
@@ -1986,7 +1989,7 @@ def render_overview():
             )
             st.altair_chart(all_stations_bar_chart, width="stretch")
 
-            def average_daily_by_rank_group(group_size):
+            def average_daily_by_rank_group(group_size, year=None):
                 group_data = []
                 group_order = []
                 for group_start in range(0, len(all_station_names), group_size):
@@ -1996,14 +1999,28 @@ def render_overview():
                     group_end = group_start + len(group_station_names)
                     group_label = f"Stations {group_start + 1}–{group_end}"
                     group_average = average_daily_by_calendar_month(
-                        group_station_names
+                        group_station_names,
+                        year=year,
                     )
                     group_average["station_group"] = group_label
                     group_data.append(group_average)
                     group_order.append(group_label)
                 return pd.concat(group_data, ignore_index=True), group_order
 
-            line_chart_data, station_group_order = average_daily_by_rank_group(100)
+            st.subheader("Average daily rentals by 100-station rank group")
+            all_years_label = "All years (2017–2022)"
+            selected_rank_year = st.selectbox(
+                "Year",
+                [all_years_label, *range(2017, 2023)],
+                key="monthly_rank_group_year",
+            )
+            rank_year = (
+                None if selected_rank_year == all_years_label else selected_rank_year
+            )
+            line_chart_data, station_group_order = average_daily_by_rank_group(
+                100,
+                year=rank_year,
+            )
             month_order = (
                 line_chart_data[
                     ["calendar_month", "month_name"]
@@ -2012,10 +2029,14 @@ def render_overview():
                 .sort_values("calendar_month")["month_name"]
                 .tolist()
             )
-            st.subheader("Average daily rentals by 100-station rank group")
             st.caption(
-                "Each line sums rentals for 100 consecutive stations ranked by total rentals, "
-                "adjusts for month length, and averages across 2017–2022."
+                "Each line sums rentals for 100 consecutive stations ranked by total rentals "
+                "across 2017–2022 and adjusts for month length. "
+                + (
+                    "Showing the average across 2017–2022."
+                    if rank_year is None
+                    else f"Showing {rank_year}."
+                )
             )
             line_chart = (
                 alt.Chart(line_chart_data)
