@@ -1,25 +1,8 @@
 # London Bikes Analysis
 
-### Requirements 
+## 1. London Bikes Dashboard
 
-1. Set up GCS Application Default Credentials
-    ```
-    gcloud auth application-default login
-    ```  
-       
-2. A Google Cloud project with the BigQuery API enabled; input your project ID in .env and dbt_bikes/profile.yml.
-
-3. Two environment files are provided:
-    - env_dbt(bike) is for dbt modelling and notebooks
-    - env_st(bike2) for running the dashboard (app.py)
-
-### Repository Contents
-
-
-
-
-
-# London Bikes Dashboard
+This browser-based dashboard analyses London Bikes' bicycle hires, providing metrics related to station over/under-utilisation, missing bicycles, hiring frequency and hiring timing. GCS-hosted data is fed into a dbt-Bigquery pipeline and Streamlit/Plotly dashboard.   
 
 ### Requirements 
 
@@ -32,7 +15,7 @@
 
 3. Use the `bike` Conda environment for dbt and notebooks. For the dashboard, use the project `.venv` as shown below.
 
-### Run the Streamlit Dashboard macOS
+#### Run the Streamlit Dashboard macOS
 
 From the project directory, create the dashboard environment once and install its dependencies:
 
@@ -49,7 +32,7 @@ source .venv/bin/activate
 python -m streamlit run app.py
 ```
 
-### Run the dashboard on Linux
+#### Run the dashboard on Linux
 
 The setup commands above also work on Linux:
 
@@ -60,7 +43,7 @@ python -m pip install streamlit altair pydeck plotly google-cloud-bigquery panda
 python -m streamlit run app.py
 ```
 
-### Run the dashboard on Windows (PowerShell)
+#### Run the dashboard on Windows (PowerShell)
 
 From the project directory, create and activate the virtual environment, install the dashboard dependencies, and start the app:
 
@@ -77,4 +60,6 @@ If PowerShell blocks environment activation, allow scripts for the current termi
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 ```
+
+### Features
 
