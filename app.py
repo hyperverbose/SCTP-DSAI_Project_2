@@ -284,14 +284,14 @@ def render_hourly_demand(selected_year: int = 2022):
 # 4c. Monthly Station Duration Chart Renderer (render_monthly_station_duration)
 @st.cache_data(ttl=3600)
 def load_monthly_station_duration() -> pd.DataFrame:
-    sql = """
+    sql = f"""
     SELECT
         FORMAT_DATE('%Y-%m', DATE(start_date)) AS month,
         start_station_id,
         start_station_name,
         COUNT(*) AS ride_count,
         ROUND(SUM(duration) / 60, 2) AS total_duration_minutes
-    FROM `bigquery-public-data.london_bicycles.cycle_hire`
+    FROM `{PROJECT}.{DATASET}.stg_hires`
     WHERE start_date IS NOT NULL
       AND bike_id IS NOT NULL
       AND start_station_id IS NOT NULL
@@ -309,13 +309,13 @@ def load_monthly_station_duration() -> pd.DataFrame:
 
 @st.cache_data(ttl=3600)
 def load_monthly_station_rentals() -> pd.DataFrame:
-    sql = """
+    sql = f"""
     SELECT
         FORMAT_DATE('%Y-%m', DATE(start_date)) AS month,
         start_station_id,
         start_station_name,
         COUNT(*) AS rental_count
-    FROM `bigquery-public-data.london_bicycles.cycle_hire`
+    FROM `{PROJECT}.{DATASET}.stg_hires`
     WHERE start_date IS NOT NULL
       AND bike_id IS NOT NULL
       AND start_station_id IS NOT NULL
