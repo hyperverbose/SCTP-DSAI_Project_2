@@ -1276,7 +1276,6 @@ def load_top_unreturned_stations():
 
 
 def render_summary():
-    st.title("London Bike Hire: Demand, Rebalancing & Dock Utilisation (2017–2022)")
     st.header("Executive Summary")
     st.caption("Network baseline, peak bottlenecks & operational value")
     annual_summary = load_summary_annual()
@@ -1291,7 +1290,7 @@ def render_summary():
     busiest_year = annual_summary.loc[annual_summary["total_hires"].idxmax()]
 
     kpi1, kpi2, kpi3 = st.columns(3)
-    kpi1.metric("Total Hires", f"{total_hires:,}")
+    kpi1.metric("Total Hires (2017-2022)", f"{total_hires:,}")
     kpi2.metric(
         "Peak Year Volume",
         f"{int(busiest_year['total_hires']):,}",
@@ -1460,7 +1459,7 @@ def render_overview():
     )
 
     stations["station_color"] = [
-        [20, 150, 90, 220] if index in active_station_indexes
+        [50, 200, 200, 220] if index in active_station_indexes
         else [90, 90, 90, 180]
         for index in stations.index
     ]
@@ -1626,7 +1625,7 @@ def render_overview():
         r1 = st.columns(4)
         with r1[0].container(border=True):
             st.metric(
-                f"Total Journeys ({selected_year})",
+                f"Total Hires ({selected_year})",
                 f"{int(year_kpis['total_journeys']):,}",
             )
         with r1[1].container(border=True):
@@ -1662,8 +1661,8 @@ def render_overview():
     # --- 6. Spatial ("Where") & Temporal ("When") Views ---
     tab_spatial, tab_temporal, tab_monthly_utilization = st.tabs(
         [
-            f"Where People Ride ({selected_year} Map & Routes)",
-            f"When People Ride ({selected_year} vs. 2017–2022 Hourly Demand)",
+            "Top Routes and Stations",
+            "Hourly Utilization",
             "Monthly Utilization",
         ]
     )
@@ -1698,7 +1697,7 @@ def render_overview():
             get_line_color=[10, 50, 221, 220],
             get_line_width="loop_width",
             line_width_units="pixels",
-            line_width_max_pixels=8,
+            line_width_max_pixels=6,
             filled=False,
             stroked=True,
             pickable=True,
@@ -1721,9 +1720,9 @@ def render_overview():
         st.markdown(
             f"""
             <div style="display:flex; gap:20px; flex-wrap:wrap; font-size:0.85rem; margin-bottom:8px;">
-                <span><b style="color:{arc_hex};">━━</b> Point-to-point corridors (fades in from origin → destination)</span>
-                <span><b style="color:{loop_hex};">◯</b> Same-station leisure loops (round trips)</span>
-                <span><b style="color:{station_hex};">●</b> Station hub activity</span>
+                <span><b style="color:{arc_hex};">━━</b> Point-to-point trips (fades in from origin → destination)</span>
+                <span><b style="color:{loop_hex};">◯</b> Same-station trips </span>
+                <span><b style="color:{station_hex};">●</b> Station hub activity (top stations: cyan) </span>
             </div>
             """,
             unsafe_allow_html=True,
@@ -2974,6 +2973,23 @@ def render_missing_bikes():
 
 
 def main():
+    st.set_page_config(layout="wide")
+    st.markdown(
+        """
+        <style>
+        [data-testid="stMainBlockContainer"] {
+            max-width: 100%;
+            padding-left: 10rem;
+            padding-right: 10rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.container(border=True):
+        st.title("London Bikes: Demand, Rebalancing & Dock Utilisation (2017–2022)")
+
     with st.sidebar.expander("Navigation", expanded=True):
         section = st.radio(
             "Dashboard section",

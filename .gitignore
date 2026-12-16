@@ -3,4 +3,5 @@ logs/
 .env
 dbt_bikes/profiles.yml
 dbt_bikes/target/
+__pycache__
 
