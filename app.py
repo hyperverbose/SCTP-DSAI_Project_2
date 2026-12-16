@@ -286,21 +286,24 @@ def render_hourly_demand(selected_year: int = 2022):
 def load_monthly_station_duration() -> pd.DataFrame:
     sql = f"""
     SELECT
-        FORMAT_DATE('%Y-%m', DATE(start_date)) AS month,
-        start_station_id,
-        start_station_name,
+        FORMAT_DATE('%Y-%m', DATE(h.start_date)) AS month,
+        active_station.id AS start_station_id,
+        active_station.name AS start_station_name,
         COUNT(*) AS ride_count,
-        ROUND(SUM(duration) / 60, 2) AS total_duration_minutes
-    FROM `{PROJECT}.{DATASET}.stg_hires`
-    WHERE start_date IS NOT NULL
-      AND bike_id IS NOT NULL
-      AND start_station_id IS NOT NULL
-      AND end_station_id IS NOT NULL
-      AND LOWER(TRIM(end_station_name)) != 'unreturned'
-      AND duration IS NOT NULL
-      AND duration >= 0
-      AND DATE(start_date) >= DATE '2017-01-01'
-      AND DATE(start_date) < DATE '2023-01-01'
+        ROUND(SUM(h.duration) / 60, 2) AS total_duration_minutes
+    FROM `{PROJECT}.{DATASET}.stg_hires` AS h
+    INNER JOIN `{PROJECT}.{DATASET}.dim_stations` AS active_station
+      ON REGEXP_REPLACE(
+          REGEXP_REPLACE(TRIM(active_station.name), r'\\s+', ' '),
+          r'\\s+,',
+          ','
+      ) = h.start_station_name
+    WHERE h.start_date IS NOT NULL
+      AND h.bike_id IS NOT NULL
+      AND h.end_station_id IS NOT NULL
+      AND LOWER(TRIM(h.end_station_name)) != 'unreturned'
+      AND DATE(h.start_date) >= DATE '2017-01-01'
+      AND DATE(h.start_date) < DATE '2023-01-01'
     GROUP BY month, start_station_id, start_station_name
     ORDER BY month, total_duration_minutes DESC
     """
@@ -311,18 +314,23 @@ def load_monthly_station_duration() -> pd.DataFrame:
 def load_monthly_station_rentals() -> pd.DataFrame:
     sql = f"""
     SELECT
-        FORMAT_DATE('%Y-%m', DATE(start_date)) AS month,
-        start_station_id,
-        start_station_name,
+        FORMAT_DATE('%Y-%m', DATE(h.start_date)) AS month,
+        active_station.id AS start_station_id,
+        active_station.name AS start_station_name,
         COUNT(*) AS rental_count
-    FROM `{PROJECT}.{DATASET}.stg_hires`
-    WHERE start_date IS NOT NULL
-      AND bike_id IS NOT NULL
-      AND start_station_id IS NOT NULL
-      AND end_station_id IS NOT NULL
-      AND LOWER(TRIM(end_station_name)) != 'unreturned'
-      AND DATE(start_date) >= DATE '2017-01-01'
-      AND DATE(start_date) < DATE '2023-01-01'
+    FROM `{PROJECT}.{DATASET}.stg_hires` AS h
+    INNER JOIN `{PROJECT}.{DATASET}.dim_stations` AS active_station
+      ON REGEXP_REPLACE(
+          REGEXP_REPLACE(TRIM(active_station.name), r'\\s+', ' '),
+          r'\\s+,',
+          ','
+      ) = h.start_station_name
+    WHERE h.start_date IS NOT NULL
+      AND h.bike_id IS NOT NULL
+      AND h.end_station_id IS NOT NULL
+      AND LOWER(TRIM(h.end_station_name)) != 'unreturned'
+      AND DATE(h.start_date) >= DATE '2017-01-01'
+      AND DATE(h.start_date) < DATE '2023-01-01'
     GROUP BY month, start_station_id, start_station_name
     ORDER BY month, start_station_name
     """
@@ -1957,10 +1965,10 @@ def render_overview():
                 all_station_names
             )
             st.subheader(
-                "Average daily rentals by calendar month for all stations"
+                "Average daily rentals by calendar month for active stations"
             )
             st.caption(
-                "System-wide daily rental average for each month-of-year, averaged across 2017–2022."
+                "Daily rental average for all matching active stations, by month-of-year, averaged across 2017–2022."
             )
             all_stations_bar_chart = (
                 alt.Chart(average_daily_all_stations)
@@ -2029,8 +2037,8 @@ def render_overview():
                 .tolist()
             )
             st.caption(
-                "Each line sums rentals for 100 consecutive stations ranked by total rentals "
-                "across 2017–2022 and adjusts for month length. "
+                "Each line sums rentals for 100 consecutive active stations ranked by "
+                "total rentals across 2017–2022 and adjusts for month length. "
                 + (
                     "Showing the average across 2017–2022."
                     if rank_year is None
@@ -2078,7 +2086,7 @@ def render_overview():
             ]
             show_key_finding(
                 f"**Key finding:** {busiest_month['month']} had the highest "
-                f"monthly rental total across stations "
+                f"monthly rental total across active stations "
                 f"({int(busiest_month['rental_count']):,} rentals). "
                 f"{pd.Timestamp(year=2000, month=int(peak_calendar_month['calendar_month']), day=1).strftime('%B')} "
                 f"is the peak season, averaged "
@@ -2087,7 +2095,7 @@ def render_overview():
 
             st.subheader("Top stations by monthly rental count")
             st.caption(
-                "Monthly station rental counts, 2017–2022; showing the 10 busiest stations."
+                "Monthly active-station rental counts, 2017–2022; showing the 10 busiest stations."
             )
             plot_data = _top_monthly_stations(
                 rentals,
@@ -2132,7 +2140,7 @@ def render_overview():
 
         st.divider()
         st.subheader("Top stations by monthly rental duration")
-        st.caption("Monthly station ride duration, 2017–2022; showing the 10 busiest stations.")
+        st.caption("Monthly active-station ride duration, 2017–2022; showing the 10 busiest stations.")
         duration = load_monthly_station_duration()
         if duration.empty:
             st.info("No monthly duration data is available.")
