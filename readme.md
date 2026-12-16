@@ -1,25 +1,8 @@
 # London Bikes Analysis
 
-### Requirements 
+## 1. London Bikes Dashboard
 
-1. Set up GCS Application Default Credentials
-    ```
-    gcloud auth application-default login
-    ```  
-       
-2. A Google Cloud project with the BigQuery API enabled; input your project ID in .env and dbt_bikes/profile.yml.
-
-3. Two environment files are provided:
-    - env_dbt(bike) is for dbt modelling and notebooks
-    - env_st(bike2) for running the dashboard (app.py)
-
-### Repository Contents
-
-
-
-
-
-# London Bikes Dashboard
+This browser-based dashboard analyses London Bikes' bicycle hires, providing metrics related to station over/under-utilisation, missing bicycles, hiring frequency and hiring timing. GCS-hosted data is fed into a dbt-Bigquery pipeline and Streamlit/Plotly dashboard.
 
 ### Requirements 
 
@@ -30,51 +13,52 @@
        
 2. A Google Cloud project with the BigQuery API enabled; input your project ID in .env and dbt_bikes/profile.yml.
 
-3. Use the `bike` Conda environment for dbt and notebooks. For the dashboard, use the project `.venv` as shown below.
+3. Use the `bike` Conda environment (env_dbt.yml) for dbt and notebooks. For the dashboard, use the `bike2` Conda environment (env_st.yml).
 
-### Run the Streamlit Dashboard macOS
+### Features
 
-From the project directory, create the dashboard environment once and install its dependencies:
+Key metrics and analyses are summarised over five dashboard views:
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install streamlit altair pydeck plotly google-cloud-bigquery pandas pyarrow db-dtypes
+| **Page**                          | **Content**                            |
+|-----------------------------------|----------------------------------------|
+| Executive Summary                 | Baseline and peak activity; most/least active stations |
+| Network & Demand                  | Geographical map; hourly and monthly trends |
+| Peak-Hour Rebalancing             | Identifying bike and dock shortages |
+| Lowest-Demand Stations            | Identifying stations for downsizing |
+| Data Quality & Risk: Missing Bikes| Metrics and analysis regarding unreturned bikes |
+
+### Data Pipeline
+
+```
+Google Cloud Storage
+→ BigQuery (raw tables: cycle_hires, cycle_stations)
+    → dbt_bikes/seeds/  (source: missing_fix.csv)
+    → dbt_bikes/models/ (models)
+        staging/        (stg_hires, stg_stations)
+        star/           (fact_hires, dim_stations)
+        marts/          (rebalancing analytics, monthly and hourly summaries)
 ```
 
-Whenever you open a new terminal, activate `.venv` from the project directory before running the app:
+## 2. Orchestration 
 
-```bash
-source .venv/bin/activate
-python -m streamlit run app.py
-```
+Includes a Dagster-based pipeline schuduler: everyday at midnight, re-generate all tables from raw data in GCS, and run data quality tests using dbt, dbt-utils and dbt-expectations.
 
-### Run the dashboard on Linux
+### Requirements 
 
-The setup commands above also work on Linux:
+1. A Google Cloud project with the BigQuery API enabled; input your project ID in .env and dbt_bikes/profile.yml.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install streamlit altair pydeck plotly google-cloud-bigquery pandas pyarrow db-dtypes
-python -m streamlit run app.py
-```
+2. A keyfile .json for the same GCS project; input the full path in dbt_bikes/profile.yml. 
 
-### Run the dashboard on Windows (PowerShell)
+3. Create and activate the `bike-dagster` Conda environment (env_dag.yml).
 
-From the project directory, create and activate the virtual environment, install the dashboard dependencies, and start the app:
+4. Activate the Dagster webserver:
+    ```
+    cd dagster_bikes
+    dagster dev
+    ```
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install streamlit altair pydeck plotly google-cloud-bigquery pandas pyarrow db-dtypes
-python -m streamlit run app.py
-```
+### Data Tests
 
-If PowerShell blocks environment activation, allow scripts for the current terminal session and activate again:
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
-```
+
 
