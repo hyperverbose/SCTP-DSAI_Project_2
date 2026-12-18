@@ -6,6 +6,7 @@ models:
         description: Unique rental identifier
         tests:
           - dbt_expectations.expect_column_to_exist
+          - unique
           - not_null
       - name: start_station_name
         tests:

@@ -36,8 +36,17 @@ Google Cloud Storage
     → dbt_bikes/models/ (models)
         staging/        (stg_hires, stg_stations)
         star/           (fact_hires, dim_stations)
-        marts/          (rebalancing analytics, monthly and hourly summaries)
+        marts/          (monthly and hourly summaries, hourly bike and dock capacity at stations)
 ```
+
+<img src="/home/user/repo/Projects/SCTP-DSAI_Project_2/docs/pipeline_overview.png">
+
+### Additional Documentation
+
+Supporting information is provided in /docs
+- Presentation slides 
+- Notebooks detailing the EDA/Data Cleaning and Missing Bikes investigations
+- Data flow diagram
 
 ## 2. Orchestration 
 
@@ -59,6 +68,11 @@ Includes a Dagster-based pipeline schuduler: everyday at midnight, re-generate a
 
 ### Data Tests
 
-
+```
+→ models/sources.yml        (raw tables: unique, non-null IDs, non-null station names)
+→ models/staging/schema.yml (stg_hires: unique, non-null IDs, non-null station names)
+→ models/star/schema.yml    (fact_hires: unique, non-null IDs, non-null station names, duration >0s;
+                             dim_stations: unique, non-null IDs and names)
+```
 
 
