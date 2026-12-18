@@ -39,7 +39,7 @@ Google Cloud Storage
         marts/          (monthly and hourly summaries, hourly bike and dock capacity at stations)
 ```
 
-<img src="/home/user/repo/Projects/SCTP-DSAI_Project_2/docs/pipeline_overview.png">
+<img src="https://github.com/hyperverbose/SCTP-DSAI_Project_2/blob/main/docs/pipeline_overview.png">
 
 ### Additional Documentation
 
